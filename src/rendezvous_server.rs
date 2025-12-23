@@ -1,4 +1,5 @@
 use crate::common::*;
+use crate::jwt;
 use crate::peer::*;
 use hbb_common::{
     allow_err, bail,
@@ -60,6 +61,7 @@ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
+static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 struct Inner {
@@ -158,6 +160,28 @@ impl RendezvousServer {
                 "N"
             }
         );
+
+        // MUST_LOGIN: 是否必须登录才能连接
+        let must_login = get_arg("must-login");
+        if must_login.to_uppercase() == "Y"
+            || (must_login.is_empty()
+                && std::env::var("MUST_LOGIN")
+                    .unwrap_or_default()
+                    .to_uppercase()
+                    == "Y")
+        {
+            MUST_LOGIN.store(true, Ordering::SeqCst);
+        }
+        log::info!(
+            "MUST_LOGIN={}",
+            if MUST_LOGIN.load(Ordering::SeqCst) {
+                "Y"
+            } else {
+                "N"
+            }
+        );
+        log::info!("JWT config: {}", jwt::get_config_status());
+
         if test_addr.to_lowercase() != "no" {
             let test_addr = if test_addr.is_empty() {
                 listener.local_addr()?
@@ -688,6 +712,138 @@ impl RendezvousServer {
             });
             return Ok((msg_out, None));
         }
+
+        // JWT token 验证（当 MUST_LOGIN=Y 时生效）
+        if MUST_LOGIN.load(Ordering::SeqCst) {
+            // 调试日志：打印 token 信息
+            log::info!(
+                "PunchHoleRequest from {} for peer {}: token_len={}, version={}",
+                addr, ph.id, ph.token.len(), ph.version
+            );
+            
+            if ph.token.is_empty() {
+                log::warn!(
+                    "Connection rejected from {} for peer {} - login required but no token provided",
+                    addr, ph.id
+                );
+                let mut msg_out = RendezvousMessage::new();
+                msg_out.set_punch_hole_response(PunchHoleResponse {
+                    other_failure: String::from("Connection failed, please login first!"),
+                    ..Default::default()
+                });
+                return Ok((msg_out, None));
+            }
+
+            // 如果配置了 JWT 密钥，则验证 token
+            if jwt::is_configured() {
+                match jwt::verify_token(&ph.token) {
+                    Ok(claims) => {
+                        log::debug!(
+                            "Token verified for user_id: {}, connecting to peer: {}",
+                            claims.get_user_id(), ph.id
+                        );
+                        
+                        // 检查用户远程连接权限
+                        if jwt::is_remote_check_enabled() {
+                            let user_id = claims.get_user_id();
+                            match jwt::check_user_remote_permission(user_id).await {
+                                Ok(allowed) => {
+                                    if !allowed {
+                                        log::warn!(
+                                            "Remote connection rejected for user_id: {} - permission denied",
+                                            user_id
+                                        );
+                                        let mut msg_out = RendezvousMessage::new();
+                                        msg_out.set_punch_hole_response(PunchHoleResponse {
+                                            other_failure: String::from("Remote connection not allowed. Please contact administrator."),
+                                            ..Default::default()
+                                        });
+                                        return Ok((msg_out, None));
+                                    }
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to check remote permission for user {}: {}", user_id, e);
+                                    // 检查失败时默认拒绝连接（安全考虑）
+                                    let mut msg_out = RendezvousMessage::new();
+                                    msg_out.set_punch_hole_response(PunchHoleResponse {
+                                        other_failure: String::from("Permission check failed. Please try again later."),
+                                        ..Default::default()
+                                    });
+                                    return Ok((msg_out, None));
+                                }
+                            }
+
+                            // 检查设备是否被禁用（被控端和控制端）
+                            let source_id = if ph.source_id.is_empty() { None } else { Some(ph.source_id.as_str()) };
+                            match jwt::check_peer_status(&ph.id, source_id).await {
+                                Ok(status) => {
+                                    // 检查被控端设备
+                                    if !status.target_allowed {
+                                        log::warn!(
+                                            "Target device {} is disabled, connection rejected",
+                                            ph.id
+                                        );
+                                        let mut msg_out = RendezvousMessage::new();
+                                        msg_out.set_punch_hole_response(PunchHoleResponse {
+                                            other_failure: String::from("Target device is disabled. Please contact administrator."),
+                                            ..Default::default()
+                                        });
+                                        return Ok((msg_out, None));
+                                    }
+                                    // 检查控制端设备
+                                    if !status.source_allowed {
+                                        log::warn!(
+                                            "Source device {} is disabled, connection rejected",
+                                            ph.source_id
+                                        );
+                                        let mut msg_out = RendezvousMessage::new();
+                                        msg_out.set_punch_hole_response(PunchHoleResponse {
+                                            other_failure: String::from("Your device is disabled. Please contact administrator."),
+                                            ..Default::default()
+                                        });
+                                        return Ok((msg_out, None));
+                                    }
+                                }
+                                Err(e) => {
+                                    log::error!("Failed to check peer status for {}: {}", ph.id, e);
+                                    // 检查失败时默认拒绝连接（安全考虑）
+                                    let mut msg_out = RendezvousMessage::new();
+                                    msg_out.set_punch_hole_response(PunchHoleResponse {
+                                        other_failure: String::from("Device status check failed. Please try again later."),
+                                        ..Default::default()
+                                    });
+                                    return Ok((msg_out, None));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Token verification failed from {} for peer {}: {}",
+                            addr, ph.id, e
+                        );
+                        let error_msg = match e {
+                            jwt::JwtError::Expired => "Token expired, please log out and log back in!",
+                            jwt::JwtError::SignatureInvalid => "Token signature invalid, please re-login!",
+                            _ => "Token error, please log out and log back in!",
+                        };
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_punch_hole_response(PunchHoleResponse {
+                            other_failure: String::from(error_msg),
+                            ..Default::default()
+                        });
+                        return Ok((msg_out, None));
+                    }
+                }
+            } else {
+                // 未配置 JWT 密钥，仅检查 token 是否存在（已在上面检查过）
+                log::debug!(
+                    "MUST_LOGIN enabled but JWT key not configured, accepting token for peer: {}",
+                    ph.id
+                );
+            }
+        }
+
         let id = ph.id;
         // punch hole request from A, relay to B,
         // check if in same intranet first,
@@ -917,13 +1073,15 @@ impl RendezvousServer {
         match fds.next() {
             Some("h") => {
                 res = format!(
-                    "{}\n{}\n{}\n{}\n{}\n{}\n",
+                    "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                     "relay-servers(rs) <separated by ,>",
                     "reload-geo(rg)",
                     "ip-blocker(ib) [<ip>|<number>] [-]",
                     "ip-changes(ic) [<id>|<number>] [-]",
-                    "always-use-relay(aur)",
-                    "test-geo(tg) <ip1> <ip2>"
+                    "always-use-relay(aur) [Y|N]",
+                    "test-geo(tg) <ip1> <ip2>",
+                    "must-login(ml) [Y|N]",
+                    "jwt-status(js)"
                 )
             }
             Some("relay-servers" | "rs") => {
@@ -1049,6 +1207,32 @@ impl RendezvousServer {
                         }
                     }
                 }
+            }
+            Some("must-login" | "ml") => {
+                if let Some(val) = fds.next() {
+                    if val.to_uppercase() == "Y" {
+                        MUST_LOGIN.store(true, Ordering::SeqCst);
+                        let _ = writeln!(res, "MUST_LOGIN set to Y");
+                    } else {
+                        MUST_LOGIN.store(false, Ordering::SeqCst);
+                        let _ = writeln!(res, "MUST_LOGIN set to N");
+                    }
+                } else {
+                    let _ = writeln!(
+                        res,
+                        "MUST_LOGIN: {}",
+                        if MUST_LOGIN.load(Ordering::SeqCst) { "Y" } else { "N" }
+                    );
+                }
+            }
+            Some("jwt-status" | "js") => {
+                let _ = writeln!(res, "JWT configured: {}", jwt::is_configured());
+                let _ = writeln!(res, "{}", jwt::get_config_status());
+                let _ = writeln!(
+                    res,
+                    "MUST_LOGIN: {}",
+                    if MUST_LOGIN.load(Ordering::SeqCst) { "Y" } else { "N" }
+                );
             }
             _ => {}
         }
