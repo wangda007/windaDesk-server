@@ -1,3 +1,4 @@
+use hbbs::license;
 use async_speed_limit::Limiter;
 use async_trait::async_trait;
 use hbb_common::{
@@ -47,6 +48,10 @@ const BLOCKLIST_FILE: &str = "blocklist.txt";
 
 #[tokio::main(flavor = "multi_thread")]
 pub async fn start(port: &str, key: &str) -> ResultType<()> {
+    // 初始化 License 模块
+    license::init();
+    log::info!("License status: {}", license::get_status());
+
     let key = get_server_sk(key);
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
@@ -429,6 +434,11 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 if !key.is_empty() && rf.licence_key != key {
                     log::warn!("Relay authentication failed from {} - invalid key", addr);
+                    return;
+                }
+                // License 校验
+                if let Err(e) = license::validate() {
+                    log::warn!("Relay license validation failed from {}: {}", addr, e);
                     return;
                 }
                 if !rf.uuid.is_empty() {

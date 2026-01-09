@@ -1,5 +1,6 @@
 use crate::common::*;
 use crate::jwt;
+use crate::license;
 use crate::peer::*;
 use hbb_common::{
     allow_err, bail,
@@ -181,6 +182,10 @@ impl RendezvousServer {
             }
         );
         log::info!("JWT config: {}", jwt::get_config_status());
+
+        // 初始化 License 模块
+        license::init();
+        log::info!("License status: {}", license::get_status());
 
         if test_addr.to_lowercase() != "no" {
             let test_addr = if test_addr.is_empty() {
@@ -708,6 +713,20 @@ impl RendezvousServer {
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                ..Default::default()
+            });
+            return Ok((msg_out, None));
+        }
+
+        // License 校验 (优先于 MUST_LOGIN)
+        if let Err(e) = license::validate() {
+            log::warn!(
+                "License validation failed from {} for peer {}: {}",
+                addr, ph.id, e
+            );
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_punch_hole_response(PunchHoleResponse {
+                other_failure: format!("System not authorized: {}", e),
                 ..Default::default()
             });
             return Ok((msg_out, None));
