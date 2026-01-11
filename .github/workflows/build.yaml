@@ -27,22 +27,22 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools musl-dev
+
       - name: Install toolchain
         uses: actions-rs/toolchain@v1
         with:
-          toolchain: "1.81"
+          toolchain: stable
           override: true
           default: true
-          components: rustfmt
           profile: minimal
           target: x86_64-unknown-linux-musl
 
       - name: Build
-        uses: actions-rs/cargo@v1
-        with:
-          command: build
-          args: --release --all-features --target=x86_64-unknown-linux-musl
-          use-cross: true  
+        run: cargo build --release --all-features --target=x86_64-unknown-linux-musl
 
       - name: Exec chmod
         run: chmod -v a+x target/x86_64-unknown-linux-musl/release/*
