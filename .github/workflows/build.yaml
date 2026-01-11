@@ -30,7 +30,12 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools musl-dev
+          sudo apt-get install -y musl-tools musl-dev sqlite3
+
+      - name: Setup SQLite database for sqlx compile-time check
+        run: |
+          touch db_v2.sqlite3
+          sqlite3 db_v2.sqlite3 "CREATE TABLE IF NOT EXISTS peer (guid blob primary key not null, id varchar(100) not null, uuid blob not null, pk blob not null, created_at datetime not null default(current_timestamp), user blob, status tinyint, note varchar(300), info text not null);"
 
       - name: Install toolchain
         uses: actions-rs/toolchain@v1
