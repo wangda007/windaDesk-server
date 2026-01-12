@@ -40,5 +40,13 @@ bash
 超级管理员版：有私钥，可生成/管理 License
 客户版：仅有公钥，只能激活/查看状态
 
+### 配置要求说明
+各组件配置需求
+组件	JWT_KEY	License 密钥	邮箱	数据库/Redis
+Java API	✅ 需要	✅ 需要	✅ 需要	✅ 需要
+hbbs	    ✅ 需要	    ❌	    ❌	❌
+hbbr	        ❌	    ❌	    ❌	❌
+RustDesk 客户端	❌	    ❌	    ❌	❌
+
 
 
