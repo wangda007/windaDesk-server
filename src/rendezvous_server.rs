@@ -897,7 +897,9 @@ impl RendezvousServer {
                 let r = peer.read().await;
                 (r.last_reg_time.elapsed().as_millis() as i32, r.socket_addr)
             };
-            if elapsed >= REG_TIMEOUT {
+            // Check if peer has active WebSocket connection before declaring offline
+            let has_ws_connection = self.ws_map.lock().await.contains_key(&try_into_v4(peer_addr));
+            if elapsed >= REG_TIMEOUT && !has_ws_connection {
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
@@ -969,13 +971,20 @@ impl RendezvousServer {
         peers: Vec<String>,
     ) -> ResultType<()> {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
+        let ws_map = self.ws_map.lock().await;
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-                let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i32;
+                let (elapsed, peer_addr) = {
+                    let r = peer.read().await;
+                    (r.last_reg_time.elapsed().as_millis() as i32, r.socket_addr)
+                };
+                // Check if peer has active WebSocket connection
+                let has_ws_connection = ws_map.contains_key(&try_into_v4(peer_addr));
                 // bytes index from left to right
                 let states_idx = i / 8;
                 let bit_idx = 7 - i % 8;
-                if elapsed < REG_TIMEOUT {
+                // Peer is online if: last_reg_time < 30s OR has active WebSocket connection
+                if elapsed < REG_TIMEOUT || has_ws_connection {
                     states[states_idx] |= 0x01 << bit_idx;
                 }
             }
@@ -1035,13 +1044,20 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<()> {
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
-        if let Some(addr) = to_addr {
+        if let Some(peer_addr) = to_addr {
             // Check ws_map first for WebSocket connections
-            let mut sink = self.ws_map.lock().await.remove(&try_into_v4(addr));
-            if let Some(s) = sink.as_mut() {
+            let peer_addr_v4 = try_into_v4(peer_addr);
+            let mut sink = self.ws_map.lock().await.remove(&peer_addr_v4);
+            if sink.is_some() {
+                // Send message through WebSocket
                 Self::send_to_sink(&mut sink, msg).await;
+                // Put the sink back into ws_map for future use
+                if let Some(s) = sink {
+                    self.ws_map.lock().await.insert(peer_addr_v4, s);
+                }
             } else {
-                self.tx.send(Data::Msg(msg.into(), addr))?;
+                // Fallback to UDP for non-WebSocket peers
+                self.tx.send(Data::Msg(msg.into(), peer_addr))?;
             }
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
