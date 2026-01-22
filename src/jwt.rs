@@ -1,9 +1,9 @@
+use crate::security_config;
 use hbb_common::log;
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// JWT 密钥，从环境变量 RUSTDESK_API_JWT_KEY 读取
 /// 如果未设置，则为空字符串（不进行 JWT 验证，仅检查 token 是否存在）
@@ -15,18 +15,14 @@ pub static SECRET: Lazy<String> =
 pub static API_SERVER: Lazy<String> =
     Lazy::new(|| env::var("RUSTDESK_API_SERVER").unwrap_or_else(|_| "http://127.0.0.1:21114".to_string()));
 
-/// 是否启用远程权限检查，从环境变量 CHECK_REMOTE_PERMISSION 读取
-/// 默认为 false（不检查）
-pub static CHECK_REMOTE_PERMISSION: AtomicBool = AtomicBool::new(false);
-
 pub fn init_check_remote_permission() {
-    let enabled = env::var("CHECK_REMOTE_PERMISSION")
-        .map(|v| v.to_lowercase() == "y" || v.to_lowercase() == "true" || v == "1")
-        .unwrap_or(false);
-    CHECK_REMOTE_PERMISSION.store(enabled, Ordering::SeqCst);
-    if enabled {
-        log::info!("Remote permission check enabled, API server: {}", *API_SERVER);
-    }
+    // 从 security.conf 读取配置
+    security_config::init();
+    log::info!(
+        "Remote permission check: {}, API server: {}",
+        if security_config::check_remote_permission() { "enabled" } else { "disabled" },
+        *API_SERVER
+    );
 }
 
 /// JWT Claims 结构体
@@ -176,7 +172,7 @@ pub fn get_config_status() -> String {
 
 /// 检查远程权限是否启用
 pub fn is_remote_check_enabled() -> bool {
-    CHECK_REMOTE_PERMISSION.load(Ordering::SeqCst)
+    security_config::check_remote_permission()
 }
 
 /// API 响应结构

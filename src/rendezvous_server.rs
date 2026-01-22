@@ -1,6 +1,7 @@
 use crate::common::*;
 use crate::jwt;
 use crate::license;
+use crate::security_config;
 use crate::peer::*;
 use hbb_common::{
     allow_err, bail,
@@ -62,7 +63,6 @@ static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
-static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
 struct Inner {
@@ -164,25 +164,9 @@ impl RendezvousServer {
             }
         );
 
-        // MUST_LOGIN: 是否必须登录才能连接
-        let must_login = get_arg("must-login");
-        if must_login.to_uppercase() == "Y"
-            || (must_login.is_empty()
-                && std::env::var("MUST_LOGIN")
-                    .unwrap_or_default()
-                    .to_uppercase()
-                    == "Y")
-        {
-            MUST_LOGIN.store(true, Ordering::SeqCst);
-        }
-        log::info!(
-            "MUST_LOGIN={}",
-            if MUST_LOGIN.load(Ordering::SeqCst) {
-                "Y"
-            } else {
-                "N"
-            }
-        );
+        // 初始化安全配置（从 security.conf 读取）
+        security_config::init();
+        log::info!("Security config: {}", security_config::get_status());
         log::info!("JWT config: {}", jwt::get_config_status());
 
         // 初始化 License 模块
@@ -756,7 +740,7 @@ impl RendezvousServer {
         }
 
         // JWT token 验证（当 MUST_LOGIN=Y 时生效）
-        if MUST_LOGIN.load(Ordering::SeqCst) {
+        if security_config::must_login() {
             // 调试日志：打印 token 信息
             log::info!(
                 "PunchHoleRequest from {} for peer {}: token_len={}, version={}",
@@ -1275,17 +1259,17 @@ impl RendezvousServer {
             Some("must-login" | "ml") => {
                 if let Some(val) = fds.next() {
                     if val.to_uppercase() == "Y" {
-                        MUST_LOGIN.store(true, Ordering::SeqCst);
-                        let _ = writeln!(res, "MUST_LOGIN set to Y");
+                        security_config::MUST_LOGIN.store(true, Ordering::SeqCst);
+                        let _ = writeln!(res, "MUST_LOGIN set to Y (runtime override)");
                     } else {
-                        MUST_LOGIN.store(false, Ordering::SeqCst);
-                        let _ = writeln!(res, "MUST_LOGIN set to N");
+                        security_config::MUST_LOGIN.store(false, Ordering::SeqCst);
+                        let _ = writeln!(res, "MUST_LOGIN set to N (runtime override)");
                     }
                 } else {
                     let _ = writeln!(
                         res,
                         "MUST_LOGIN: {}",
-                        if MUST_LOGIN.load(Ordering::SeqCst) { "Y" } else { "N" }
+                        if security_config::must_login() { "Y" } else { "N" }
                     );
                 }
             }
@@ -1295,7 +1279,7 @@ impl RendezvousServer {
                 let _ = writeln!(
                     res,
                     "MUST_LOGIN: {}",
-                    if MUST_LOGIN.load(Ordering::SeqCst) { "Y" } else { "N" }
+                    if security_config::must_login() { "Y" } else { "N" }
                 );
             }
             _ => {}
