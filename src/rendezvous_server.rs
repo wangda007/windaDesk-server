@@ -760,37 +760,78 @@ impl RendezvousServer {
                 return Ok((msg_out, None));
             }
 
-            // 如果配置了 JWT 密钥，则验证 token
-            if jwt::is_configured() {
-                match jwt::verify_token(&ph.token) {
-                    Ok(claims) => {
-                        log::debug!(
-                            "Token verified for user_id: {}, connecting to peer: {}",
-                            claims.get_user_id(), ph.id
-                        );
-                        
-                        // 检查用户远程连接权限
-                        if jwt::is_remote_check_enabled() {
-                            let user_id = claims.get_user_id();
-                            match jwt::check_user_remote_permission(user_id).await {
-                                Ok(allowed) => {
-                                    if !allowed {
-                                        log::warn!(
-                                            "Remote connection rejected for user_id: {} - permission denied",
-                                            user_id
-                                        );
-                                        let mut msg_out = RendezvousMessage::new();
-                                        msg_out.set_punch_hole_response(PunchHoleResponse {
-                                            other_failure: String::from("Remote connection not allowed. Please contact administrator."),
-                                            ..Default::default()
-                                        });
-                                        return Ok((msg_out, None));
-                                    }
+            // 验证 token（无论是否配置 JWT 密钥都进行解析，verify_token 会自动处理无密钥的情况）
+            match jwt::verify_token(&ph.token) {
+                Ok(claims) => {
+                    log::debug!(
+                        "Token verified for user_id: {}, connecting to peer: {} (jwt_key_configured={})",
+                        claims.get_user_id(), ph.id, jwt::is_configured()
+                    );
+                    
+                    // 检查用户远程连接权限（无论 JWT 密钥是否配置，都必须执行权限检查）
+                    if jwt::is_remote_check_enabled() {
+                        let user_id = claims.get_user_id();
+                        match jwt::check_user_remote_permission(user_id).await {
+                            Ok(allowed) => {
+                                if !allowed {
+                                    log::warn!(
+                                        "Remote connection rejected for user_id: {} - permission denied",
+                                        user_id
+                                    );
+                                    let mut msg_out = RendezvousMessage::new();
+                                    msg_out.set_punch_hole_response(PunchHoleResponse {
+                                        other_failure: String::from("Remote connection not allowed. Please contact administrator."),
+                                        ..Default::default()
+                                    });
+                                    return Ok((msg_out, None));
                                 }
-                                Err(e) => {
-                                    log::error!("Failed to check remote permission for user {}: {}", user_id, e);
-                                    // 使用 API 返回的具体错误信息
-                                    let error_msg = translate_api_error(&e);
+                            }
+                            Err(e) => {
+                                log::error!("Failed to check remote permission for user {}: {}", user_id, e);
+                                // 使用 API 返回的具体错误信息
+                                let error_msg = translate_api_error(&e);
+                                let mut msg_out = RendezvousMessage::new();
+                                msg_out.set_punch_hole_response(PunchHoleResponse {
+                                    other_failure: error_msg,
+                                    ..Default::default()
+                                });
+                                return Ok((msg_out, None));
+                            }
+                        }
+
+                        // 检查设备是否被禁用（被控端和控制端）
+                        let source_id = if ph.source_id.is_empty() { None } else { Some(ph.source_id.as_str()) };
+                        match jwt::check_peer_status(&ph.id, source_id).await {
+                            Ok(status) => {
+                                // 检查被控端设备
+                                if !status.target_allowed {
+                                    log::warn!(
+                                        "Target device {} rejected: {}",
+                                        ph.id, status.target_error
+                                    );
+                                    let error_msg = if status.target_error.is_empty() {
+                                        String::from("Target device is not allowed. Please contact administrator.")
+                                    } else {
+                                        status.target_error
+                                    };
+                                    let mut msg_out = RendezvousMessage::new();
+                                    msg_out.set_punch_hole_response(PunchHoleResponse {
+                                        other_failure: error_msg,
+                                        ..Default::default()
+                                    });
+                                    return Ok((msg_out, None));
+                                }
+                                // 检查控制端设备
+                                if !status.source_allowed {
+                                    log::warn!(
+                                        "Source device {} rejected: {}",
+                                        ph.source_id, status.source_error
+                                    );
+                                    let error_msg = if status.source_error.is_empty() {
+                                        String::from("Your device is not allowed. Please contact administrator.")
+                                    } else {
+                                        status.source_error
+                                    };
                                     let mut msg_out = RendezvousMessage::new();
                                     msg_out.set_punch_hole_response(PunchHoleResponse {
                                         other_failure: error_msg,
@@ -799,85 +840,36 @@ impl RendezvousServer {
                                     return Ok((msg_out, None));
                                 }
                             }
-
-                            // 检查设备是否被禁用（被控端和控制端）
-                            let source_id = if ph.source_id.is_empty() { None } else { Some(ph.source_id.as_str()) };
-                            match jwt::check_peer_status(&ph.id, source_id).await {
-                                Ok(status) => {
-                                    // 检查被控端设备
-                                    if !status.target_allowed {
-                                        log::warn!(
-                                            "Target device {} rejected: {}",
-                                            ph.id, status.target_error
-                                        );
-                                        let error_msg = if status.target_error.is_empty() {
-                                            String::from("Target device is not allowed. Please contact administrator.")
-                                        } else {
-                                            status.target_error
-                                        };
-                                        let mut msg_out = RendezvousMessage::new();
-                                        msg_out.set_punch_hole_response(PunchHoleResponse {
-                                            other_failure: error_msg,
-                                            ..Default::default()
-                                        });
-                                        return Ok((msg_out, None));
-                                    }
-                                    // 检查控制端设备
-                                    if !status.source_allowed {
-                                        log::warn!(
-                                            "Source device {} rejected: {}",
-                                            ph.source_id, status.source_error
-                                        );
-                                        let error_msg = if status.source_error.is_empty() {
-                                            String::from("Your device is not allowed. Please contact administrator.")
-                                        } else {
-                                            status.source_error
-                                        };
-                                        let mut msg_out = RendezvousMessage::new();
-                                        msg_out.set_punch_hole_response(PunchHoleResponse {
-                                            other_failure: error_msg,
-                                            ..Default::default()
-                                        });
-                                        return Ok((msg_out, None));
-                                    }
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to check peer status for {}: {}", ph.id, e);
-                                    // 检查失败时默认拒绝连接（安全考虑）
-                                    let mut msg_out = RendezvousMessage::new();
-                                    msg_out.set_punch_hole_response(PunchHoleResponse {
-                                        other_failure: String::from("Device status check failed. Please try again later."),
-                                        ..Default::default()
-                                    });
-                                    return Ok((msg_out, None));
-                                }
+                            Err(e) => {
+                                log::error!("Failed to check peer status for {}: {}", ph.id, e);
+                                // 检查失败时默认拒绝连接（安全考虑）
+                                let mut msg_out = RendezvousMessage::new();
+                                msg_out.set_punch_hole_response(PunchHoleResponse {
+                                    other_failure: String::from("Device status check failed. Please try again later."),
+                                    ..Default::default()
+                                });
+                                return Ok((msg_out, None));
                             }
                         }
                     }
-                    Err(e) => {
-                        log::warn!(
-                            "Token verification failed from {} for peer {}: {}",
-                            addr, ph.id, e
-                        );
-                        let error_msg = match e {
-                            jwt::JwtError::Expired => "Token expired, please log out and log back in!",
-                            jwt::JwtError::SignatureInvalid => "Token signature invalid, please re-login!",
-                            _ => "Token error, please log out and log back in!",
-                        };
-                        let mut msg_out = RendezvousMessage::new();
-                        msg_out.set_punch_hole_response(PunchHoleResponse {
-                            other_failure: String::from(error_msg),
-                            ..Default::default()
-                        });
-                        return Ok((msg_out, None));
-                    }
                 }
-            } else {
-                // 未配置 JWT 密钥，仅检查 token 是否存在（已在上面检查过）
-                log::debug!(
-                    "MUST_LOGIN enabled but JWT key not configured, accepting token for peer: {}",
-                    ph.id
-                );
+                Err(e) => {
+                    log::warn!(
+                        "Token verification failed from {} for peer {}: {}",
+                        addr, ph.id, e
+                    );
+                    let error_msg = match e {
+                        jwt::JwtError::Expired => "Token expired, please log out and log back in!",
+                        jwt::JwtError::SignatureInvalid => "Token signature invalid, please re-login!",
+                        _ => "Token error, please log out and log back in!",
+                    };
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_punch_hole_response(PunchHoleResponse {
+                        other_failure: String::from(error_msg),
+                        ..Default::default()
+                    });
+                    return Ok((msg_out, None));
+                }
             }
         }
 
