@@ -789,10 +789,11 @@ impl RendezvousServer {
                                 }
                                 Err(e) => {
                                     log::error!("Failed to check remote permission for user {}: {}", user_id, e);
-                                    // 检查失败时默认拒绝连接（安全考虑）
+                                    // 使用 API 返回的具体错误信息
+                                    let error_msg = translate_api_error(&e);
                                     let mut msg_out = RendezvousMessage::new();
                                     msg_out.set_punch_hole_response(PunchHoleResponse {
-                                        other_failure: String::from("Permission check failed. Please try again later."),
+                                        other_failure: error_msg,
                                         ..Default::default()
                                     });
                                     return Ok((msg_out, None));
@@ -806,12 +807,17 @@ impl RendezvousServer {
                                     // 检查被控端设备
                                     if !status.target_allowed {
                                         log::warn!(
-                                            "Target device {} is disabled, connection rejected",
-                                            ph.id
+                                            "Target device {} rejected: {}",
+                                            ph.id, status.target_error
                                         );
+                                        let error_msg = if status.target_error.is_empty() {
+                                            String::from("Target device is not allowed. Please contact administrator.")
+                                        } else {
+                                            status.target_error
+                                        };
                                         let mut msg_out = RendezvousMessage::new();
                                         msg_out.set_punch_hole_response(PunchHoleResponse {
-                                            other_failure: String::from("Target device is disabled. Please contact administrator."),
+                                            other_failure: error_msg,
                                             ..Default::default()
                                         });
                                         return Ok((msg_out, None));
@@ -819,12 +825,17 @@ impl RendezvousServer {
                                     // 检查控制端设备
                                     if !status.source_allowed {
                                         log::warn!(
-                                            "Source device {} is disabled, connection rejected",
-                                            ph.source_id
+                                            "Source device {} rejected: {}",
+                                            ph.source_id, status.source_error
                                         );
+                                        let error_msg = if status.source_error.is_empty() {
+                                            String::from("Your device is not allowed. Please contact administrator.")
+                                        } else {
+                                            status.source_error
+                                        };
                                         let mut msg_out = RendezvousMessage::new();
                                         msg_out.set_punch_hole_response(PunchHoleResponse {
-                                            other_failure: String::from("Your device is disabled. Please contact administrator."),
+                                            other_failure: error_msg,
                                             ..Default::default()
                                         });
                                         return Ok((msg_out, None));
@@ -1457,6 +1468,25 @@ impl RendezvousServer {
             }
         }
         false
+    }
+}
+
+/// 将 API 返回的错误码翻译为用户可读的提示信息
+fn translate_api_error(error: &str) -> String {
+    match error {
+        "TimeExpired" => String::from("Time expired, please top up to continue. (时间已耗尽，请充值后继续使用)"),
+        "AccountBanned" => String::from("Account is banned. (账号已被封禁)"),
+        "UserDisabled" => String::from("Account is disabled. (账号已被禁用)"),
+        "AccountNotApproved" => String::from("Account not approved. (账号审核未通过)"),
+        "RemoteDisabled" => String::from("Remote connection disabled by administrator. (远程连接已被管理员禁用)"),
+        _ => {
+            // 如果是 API 直接返回的可读消息，直接使用
+            if error.contains("time expired") || error.contains("时间") || error.contains("耗尽") {
+                error.to_string()
+            } else {
+                format!("Permission check failed: {}. Please try again later.", error)
+            }
+        }
     }
 }
 
