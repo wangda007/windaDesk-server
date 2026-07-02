@@ -18,13 +18,22 @@ pub(crate) fn get_expired_time() -> Instant {
         .unwrap_or(now)
 }
 
+/// 取中继项的地址部分，去掉可选的 "/国家码" 后缀（如 "1.2.3.4:21117/CN" -> "1.2.3.4:21117"）。
+/// 非中继项（不含 '/'）原样返回。
+#[allow(dead_code)]
+pub(crate) fn relay_server_addr(entry: &str) -> &str {
+    entry.split('/').next().unwrap_or(entry)
+}
+
 #[allow(dead_code)]
 pub(crate) fn test_if_valid_server(host: &str, name: &str) -> ResultType<SocketAddr> {
     use std::net::ToSocketAddrs;
-    let res = if host.contains(':') {
-        host.to_socket_addrs()?.next().context("")
+    // 允许中继项带国家码后缀（IP:PORT/CC），仅校验地址部分
+    let host_addr = relay_server_addr(host);
+    let res = if host_addr.contains(':') {
+        host_addr.to_socket_addrs()?.next().context("")
     } else {
-        format!("{}:{}", host, 0)
+        format!("{}:{}", host_addr, 0)
             .to_socket_addrs()?
             .next()
             .context("")

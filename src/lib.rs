@@ -7,3 +7,4 @@ mod version;
 pub mod jwt;
 pub mod license;
 pub mod security_config;
+pub mod geo;

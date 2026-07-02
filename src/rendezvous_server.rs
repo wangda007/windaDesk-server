@@ -1106,14 +1106,52 @@ impl RendezvousServer {
         self.relay_servers = self.relay_servers0.clone();
     }
 
-    fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
+    fn get_relay_server(&self, pa: IpAddr, pb: IpAddr) -> String {
         if self.relay_servers.is_empty() {
             return "".to_owned();
         } else if self.relay_servers.len() == 1 {
-            return self.relay_servers[0].clone();
+            return relay_server_addr(&self.relay_servers[0]).to_owned();
+        }
+        // 方案A 地理就近：优先匹配被控端(pb)所在地区，其次控制端(pa)；
+        // 无法定位或无匹配中继时降级为轮询。
+        if let Some(choice) = self.pick_geo_relay(pb).or_else(|| self.pick_geo_relay(pa)) {
+            return choice;
         }
         let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % self.relay_servers.len();
-        self.relay_servers[i].clone()
+        relay_server_addr(&self.relay_servers[i]).to_owned()
+    }
+
+    /// 根据给定 IP 的地理位置挑选中继：先同国家，再同大洲；命中则在候选集内轮询，
+    /// 返回去掉国家码后缀的地址；无法定位或无匹配返回 None。
+    fn pick_geo_relay(&self, ip: IpAddr) -> Option<String> {
+        let (country, continent) = crate::geo::lookup(ip)?;
+        let servers = &self.relay_servers;
+        // 1) 同国家
+        let same_country: Vec<&String> = servers
+            .iter()
+            .filter(|s| relay_region(s).map(|r| r == country).unwrap_or(false))
+            .collect();
+        if !same_country.is_empty() {
+            let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % same_country.len();
+            return Some(relay_server_addr(same_country[i]).to_owned());
+        }
+        // 2) 同大洲
+        if !continent.is_empty() {
+            let same_cont: Vec<&String> = servers
+                .iter()
+                .filter(|s| {
+                    relay_region(s)
+                        .and_then(country_to_continent)
+                        .map(|c| c == continent)
+                        .unwrap_or(false)
+                })
+                .collect();
+            if !same_cont.is_empty() {
+                let i = ROTATION_RELAY_SERVER.fetch_add(1, Ordering::SeqCst) % same_cont.len();
+                return Some(relay_server_addr(same_cont[i]).to_owned());
+            }
+        }
+        None
     }
 
     async fn check_cmd(&self, cmd: &str) -> String {
@@ -1482,11 +1520,35 @@ fn translate_api_error(error: &str) -> String {
     }
 }
 
+/// 取中继项中的国家码（"/"后缀），大写；无则 None。
+fn relay_region(entry: &str) -> Option<String> {
+    let mut it = entry.splitn(2, '/');
+    let _addr = it.next();
+    it.next()
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// 国家码 → 大洲码（覆盖分布式中继方案文档中列出的常见地区）。
+fn country_to_continent(cc: String) -> Option<String> {
+    let c = match cc.as_str() {
+        "CN" | "HK" | "TW" | "JP" | "KR" | "SG" | "IN" | "AE" | "MY" | "TH" | "VN" | "ID" => "AS",
+        "AU" | "NZ" => "OC",
+        "DE" | "GB" | "FR" | "NL" | "RU" | "IT" | "ES" | "SE" | "CH" | "PL" => "EU",
+        "US" | "CA" | "MX" => "NA",
+        "BR" | "AR" | "CL" | "CO" => "SA",
+        "ZA" | "EG" | "NG" | "KE" => "AF",
+        _ => return None,
+    };
+    Some(c.to_owned())
+}
+
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     let mut futs = Vec::new();
     let rs = Arc::new(Mutex::new(Vec::new()));
     for x in rs0.iter() {
-        let mut host = x.to_owned();
+        // 去掉可选的 /国家码 后缀再做连通性探测
+        let mut host = relay_server_addr(x).to_owned();
         if !host.contains(':') {
             host = format!("{}:{}", host, config::RELAY_PORT);
         }
