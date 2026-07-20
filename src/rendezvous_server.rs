@@ -64,6 +64,27 @@ type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
 static ALWAYS_USE_RELAY: AtomicBool = AtomicBool::new(false);
 
+/// hbbs 的命令口与 NAT 测试共用 base_port-1。
+///
+/// 默认仍只信任 loopback；Docker 分容器部署可显式设置
+/// `RUSTDESK_CMD_ALLOW_PRIVATE=Y`，允许同一私有容器网络中的 API 服务下发命令。
+/// 21114 不应映射到公网。
+fn is_trusted_cmd_peer(ip: IpAddr) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    if std::env::var("RUSTDESK_CMD_ALLOW_PRIVATE")
+        .map(|v| v.eq_ignore_ascii_case("Y") || v == "1")
+        .unwrap_or(false)
+    {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        };
+    }
+    false
+}
+
 #[derive(Clone)]
 struct Inner {
     serial: i32,
@@ -1331,7 +1352,7 @@ impl RendezvousServer {
     async fn handle_listener2(&self, stream: TcpStream, addr: SocketAddr) {
         let mut rs = self.clone();
         let ip = try_into_v4(addr).ip();
-        if ip.is_loopback() {
+        if is_trusted_cmd_peer(ip) {
             tokio::spawn(async move {
                 let mut stream = stream;
                 let mut buffer = [0; 1024];
