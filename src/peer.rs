@@ -177,4 +177,16 @@ impl PeerMap {
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)
     }
+
+    // Collect ids of peers currently registered within `timeout_ms`.
+    pub(crate) async fn get_online_peers(&self, timeout_ms: u128) -> HashSet<String> {
+        let mut online = HashSet::new();
+        let map = self.map.read().await;
+        for (id, peer) in map.iter() {
+            if peer.read().await.last_reg_time.elapsed().as_millis() < timeout_ms {
+                online.insert(id.clone());
+            }
+        }
+        online
+    }
 }

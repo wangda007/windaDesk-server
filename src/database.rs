@@ -46,6 +46,15 @@ pub struct Peer {
     pub status: Option<i64>,
 }
 
+#[derive(Default, serde_derive::Serialize)]
+pub struct DevicePeer {
+    pub id: String,
+    pub info: String,
+    pub status: Option<i64>,
+    pub note: Option<String>,
+    pub created_at: String,
+}
+
 impl Database {
     pub async fn new(url: &str) -> ResultType<Database> {
         if !std::path::Path::new(url).exists() {
@@ -141,6 +150,36 @@ impl Database {
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(())
+    }
+
+    // Update the note of a device by its id. Returns affected row count.
+    pub async fn set_note(&self, id: &str, note: &str) -> ResultType<u64> {
+        let res = sqlx::query("update peer set note = ? where id = ?")
+            .bind(note)
+            .bind(id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub async fn get_all_peers(&self) -> ResultType<Vec<DevicePeer>> {
+        use sqlx::Row;
+        let rows = sqlx::query(
+            "select id, info, status, note, created_at from peer order by created_at desc",
+        )
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        let mut peers = Vec::with_capacity(rows.len());
+        for row in rows {
+            peers.push(DevicePeer {
+                id: row.try_get::<String, _>("id").unwrap_or_default(),
+                info: row.try_get::<String, _>("info").unwrap_or_default(),
+                status: row.try_get::<Option<i64>, _>("status").unwrap_or_default(),
+                note: row.try_get::<Option<String>, _>("note").unwrap_or_default(),
+                created_at: row.try_get::<String, _>("created_at").unwrap_or_default(),
+            });
+        }
+        Ok(peers)
     }
 }
 
