@@ -8,12 +8,12 @@ services:
   hbbs:
     container_name: hbbs
     ports:
-      - 21115:21115
-      - 21116:21116
-      - 21116:21116/udp
-      - 21118:21118
+      - 53440:53440
+      - 53441:53441
+      - 53441:53441/udp
+      - 53443:53443
     image: rustdesk/rustdesk-server:latest
-    command: hbbs -r rustdesk.example.com:21117
+    command: hbbs -r rustdesk.example.com:53442
     volumes:
       - ./data:/root
     networks:
@@ -25,8 +25,8 @@ services:
   hbbr:
     container_name: hbbr
     ports:
-      - 21117:21117
-      - 21119:21119
+      - 53442:53442
+      - 53444:53444
     image: rustdesk/rustdesk-server:latest
     command: hbbr
     volumes:

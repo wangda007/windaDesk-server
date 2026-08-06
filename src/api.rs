@@ -29,6 +29,8 @@ pub async fn start(pm: PeerMap, port: u16) {
         .route("/api/peers", get(devices))
         .route("/api/note", post(set_note))
         .route("/api/devices/:id/note", post(set_note_path))
+        .route("/api/devices/delete", post(delete_devices))
+        .route("/api/devices/restore", post(restore_devices))
         .layer(Extension(pm));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     log::info!("HTTP API listening on http://{}/api/devices", addr);
@@ -50,8 +52,93 @@ pub fn spawn(pm: PeerMap) {
 async fn root() -> Json<Value> {
     Json(json!({
         "success": true,
-        "endpoints": ["/api/devices", "/api/note", "/api/devices/:id/note"]
+        "endpoints": ["/api/devices", "/api/note", "/api/devices/:id/note", "/api/devices/delete", "/api/devices/restore"]
     }))
+}
+
+const MAX_BATCH_IDS: usize = 200;
+
+#[derive(Deserialize)]
+struct IdsPayload {
+    ids: Vec<String>,
+}
+
+// POST /api/devices/delete  body: {"ids": ["123456789", ...]}
+// Soft delete: sets peer.deleted_at, device disappears from /api/devices
+// but its keys are kept, so it can be restored via /api/devices/restore.
+async fn delete_devices(
+    Extension(pm): Extension<PeerMap>,
+    Json(p): Json<IdsPayload>,
+) -> Json<Value> {
+    batch_soft_delete(&pm, &p.ids, false).await
+}
+
+// POST /api/devices/restore  body: {"ids": ["123456789", ...]}
+async fn restore_devices(
+    Extension(pm): Extension<PeerMap>,
+    Json(p): Json<IdsPayload>,
+) -> Json<Value> {
+    batch_soft_delete(&pm, &p.ids, true).await
+}
+
+async fn batch_soft_delete(pm: &PeerMap, ids: &[String], restore: bool) -> Json<Value> {
+    if ids.is_empty() {
+        return Json(json!({"success": false, "code": 400, "msg": "ids不能为空"}));
+    }
+    if ids.len() > MAX_BATCH_IDS {
+        return Json(json!({
+            "success": false,
+            "code": 400,
+            "msg": format!("单次最多{}个设备", MAX_BATCH_IDS)
+        }));
+    }
+    let mut results = Vec::with_capacity(ids.len());
+    let mut done = 0usize;
+    for id in ids {
+        let id = id.trim();
+        if id.is_empty() {
+            results.push(json!({"id": id, "ok": false, "reason": "empty_id"}));
+            continue;
+        }
+        let res = if restore {
+            pm.db.restore_peer(id).await
+        } else {
+            pm.db.soft_delete_peer(id).await
+        };
+        match res {
+            Ok(n) if n > 0 => {
+                done += 1;
+                if !restore {
+                    // also drop from the in-memory cache so the device
+                    // immediately shows offline and cannot be looked up
+                    pm.remove_from_memory(id).await;
+                }
+                log::info!(
+                    "device {} {} via HTTP API",
+                    id,
+                    if restore { "restored" } else { "soft-deleted" }
+                );
+                results.push(json!({"id": id, "ok": true, "reason": null}));
+            }
+            Ok(_) => {
+                results.push(json!({"id": id, "ok": false, "reason": "not_found"}));
+            }
+            Err(err) => {
+                log::error!("soft delete/restore {} failed: {}", id, err);
+                results.push(json!({"id": id, "ok": false, "reason": err.to_string()}));
+            }
+        }
+    }
+    let mut out = json!({
+        "success": true,
+        "code": 200,
+        "msg": "请求成功",
+        "total": ids.len(),
+        "results": results,
+    });
+    let key = if restore { "restored" } else { "deleted" };
+    out[key] = json!(done);
+    Json(out)
 }
 
 #[derive(Deserialize)]

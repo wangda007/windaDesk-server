@@ -168,6 +168,13 @@ impl PeerMap {
         tmp
     }
 
+    // Drop a peer from the in-memory cache (used after soft delete so the
+    // device also disappears from the online set and cannot be looked up).
+    #[inline]
+    pub(crate) async fn remove_from_memory(&self, id: &str) {
+        self.map.write().await.remove(id);
+    }
+
     #[inline]
     pub(crate) async fn get_in_memory(&self, id: &str) -> Option<LockPeer> {
         self.map.read().await.get(id).cloned()

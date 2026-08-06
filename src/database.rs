@@ -74,7 +74,17 @@ impl Database {
         let _ = pool.get().await?; // test
         let db = Database { pool };
         db.create_tables().await?;
+        db.ensure_deleted_at_column().await;
         Ok(db)
+    }
+
+    // Adds the soft-delete column to databases created before this feature.
+    async fn ensure_deleted_at_column(&self) {
+        if let Ok(mut conn) = self.pool.get().await {
+            let _ = sqlx::query("alter table peer add column deleted_at datetime")
+                .execute(conn.deref_mut())
+                .await;
+        }
     }
 
     async fn create_tables(&self) -> ResultType<()> {
@@ -105,7 +115,7 @@ impl Database {
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
         Ok(sqlx::query_as!(
             Peer,
-            "select guid, id, uuid, pk, user, status, info from peer where id = ?",
+            "select guid, id, uuid, pk, user, status, info from peer where id = ? and deleted_at is null",
             id
         )
         .fetch_optional(self.pool.get().await?.deref_mut())
@@ -119,18 +129,26 @@ impl Database {
         pk: &[u8],
         info: &str,
     ) -> ResultType<Vec<u8>> {
+        use sqlx::Row;
         let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
-        sqlx::query!(
-            "insert into peer(guid, id, uuid, pk, info) values(?, ?, ?, ?, ?)",
-            guid,
-            id,
-            uuid,
-            pk,
-            info
+        // A soft-deleted peer keeps its row (unique id index), so re-registering
+        // revives it in place: keep the original guid, refresh keys, clear deleted_at.
+        // Only the same device (matching uuid) may revive an id; otherwise the
+        // conflict is not resolved and this returns an error (-> SERVER_ERROR).
+        let row = sqlx::query(
+            "insert into peer(guid, id, uuid, pk, info) values(?, ?, ?, ?, ?) \
+             on conflict(id) do update set pk=excluded.pk, \
+             info=excluded.info, deleted_at=null where peer.uuid=excluded.uuid \
+             returning guid",
         )
-        .execute(self.pool.get().await?.deref_mut())
+        .bind(&guid)
+        .bind(id)
+        .bind(uuid)
+        .bind(pk)
+        .bind(info)
+        .fetch_one(self.pool.get().await?.deref_mut())
         .await?;
-        Ok(guid)
+        Ok(row.try_get::<Vec<u8>, _>("guid").unwrap_or(guid))
     }
 
     pub async fn update_pk(
@@ -141,7 +159,7 @@ impl Database {
         info: &str,
     ) -> ResultType<()> {
         sqlx::query!(
-            "update peer set id=?, pk=?, info=? where guid=?",
+            "update peer set id=?, pk=?, info=?, deleted_at=null where guid=?",
             id,
             pk,
             info,
@@ -162,10 +180,33 @@ impl Database {
         Ok(res.rows_affected())
     }
 
+    // Soft-delete one device by id. Returns affected row count
+    // (0 means not found or already deleted).
+    pub async fn soft_delete_peer(&self, id: &str) -> ResultType<u64> {
+        let res = sqlx::query(
+            "update peer set deleted_at = current_timestamp where id = ? and deleted_at is null",
+        )
+        .bind(id)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    // Restore a soft-deleted device by id. Returns affected row count.
+    pub async fn restore_peer(&self, id: &str) -> ResultType<u64> {
+        let res = sqlx::query(
+            "update peer set deleted_at = null where id = ? and deleted_at is not null",
+        )
+        .bind(id)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn get_all_peers(&self) -> ResultType<Vec<DevicePeer>> {
         use sqlx::Row;
         let rows = sqlx::query(
-            "select id, info, status, note, created_at from peer order by created_at desc",
+            "select id, info, status, note, created_at from peer where deleted_at is null order by created_at desc",
         )
         .fetch_all(self.pool.get().await?.deref_mut())
         .await?;
