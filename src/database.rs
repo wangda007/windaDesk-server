@@ -113,13 +113,24 @@ impl Database {
     }
 
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {
-        Ok(sqlx::query_as!(
-            Peer,
+        // Plain (runtime-checked) query: the deleted_at column is added by a
+        // runtime migration, so compile-time checked macros cannot be used here.
+        use sqlx::Row;
+        let row = sqlx::query(
             "select guid, id, uuid, pk, user, status, info from peer where id = ? and deleted_at is null",
-            id
         )
+        .bind(id)
         .fetch_optional(self.pool.get().await?.deref_mut())
-        .await?)
+        .await?;
+        Ok(row.map(|r| Peer {
+            guid: r.try_get("guid").unwrap_or_default(),
+            id: r.try_get("id").unwrap_or_default(),
+            uuid: r.try_get("uuid").unwrap_or_default(),
+            pk: r.try_get("pk").unwrap_or_default(),
+            user: r.try_get("user").unwrap_or_default(),
+            status: r.try_get("status").unwrap_or_default(),
+            info: r.try_get("info").unwrap_or_default(),
+        }))
     }
 
     pub async fn insert_peer(
@@ -158,15 +169,13 @@ impl Database {
         pk: &[u8],
         info: &str,
     ) -> ResultType<()> {
-        sqlx::query!(
-            "update peer set id=?, pk=?, info=?, deleted_at=null where guid=?",
-            id,
-            pk,
-            info,
-            guid
-        )
-        .execute(self.pool.get().await?.deref_mut())
-        .await?;
+        sqlx::query("update peer set id=?, pk=?, info=?, deleted_at=null where guid=?")
+            .bind(id)
+            .bind(pk)
+            .bind(info)
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
         Ok(())
     }
 
