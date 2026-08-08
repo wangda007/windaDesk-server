@@ -2,6 +2,13 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
 use tokio_util::codec::{Decoder, Encoder};
 
+// Fixed obfuscation mask XORed into the length-prefix header bytes to change
+// the on-wire byte signature (anti-fingerprinting). The low 2 bits of the
+// first byte are the head-length indicator and MUST stay intact, so HEAD_MASK[0]
+// keeps its low 2 bits at 0. This MUST be byte-for-byte identical on the client
+// and the server, otherwise framing breaks and no packet can be decoded.
+const HEAD_MASK: [u8; 4] = [0x9C, 0x5A, 0xE3, 0x71];
+
 #[derive(Debug, Clone, Copy)]
 pub struct BytesCodec {
     state: DecodeState,
@@ -42,19 +49,21 @@ impl BytesCodec {
         if src.is_empty() {
             return Ok(None);
         }
+        // Low 2 bits of the first byte are preserved by the mask, so the
+        // head length can be read before de-masking.
         let head_len = ((src[0] & 0x3) + 1) as usize;
         if src.len() < head_len {
             return Ok(None);
         }
-        let mut n = src[0] as usize;
+        let mut n = (src[0] ^ HEAD_MASK[0]) as usize;
         if head_len > 1 {
-            n |= (src[1] as usize) << 8;
+            n |= ((src[1] ^ HEAD_MASK[1]) as usize) << 8;
         }
         if head_len > 2 {
-            n |= (src[2] as usize) << 16;
+            n |= ((src[2] ^ HEAD_MASK[2]) as usize) << 16;
         }
         if head_len > 3 {
-            n |= (src[3] as usize) << 24;
+            n |= ((src[3] ^ HEAD_MASK[3]) as usize) << 24;
         }
         n >>= 2;
         if n > self.max_packet_length {
@@ -116,19 +125,22 @@ impl Encoder<Bytes> for BytesCodec {
             buf.put(data);
             return Ok(());
         }
-        if data.len() <= 0x3F {
-            buf.put_u8((data.len() << 2) as u8);
+        let (head_len, value) = if data.len() <= 0x3F {
+            (1usize, (data.len() << 2) as u32)
         } else if data.len() <= 0x3FFF {
-            buf.put_u16_le((data.len() << 2) as u16 | 0x1);
+            (2, (data.len() << 2) as u32 | 0x1)
         } else if data.len() <= 0x3FFFFF {
-            let h = (data.len() << 2) as u32 | 0x2;
-            buf.put_u16_le((h & 0xFFFF) as u16);
-            buf.put_u8((h >> 16) as u8);
+            (3, (data.len() << 2) as u32 | 0x2)
         } else if data.len() <= 0x3FFFFFFF {
-            buf.put_u32_le((data.len() << 2) as u32 | 0x3);
+            (4, (data.len() << 2) as u32 | 0x3)
         } else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Overflow"));
+        };
+        let mut head = [0u8; 4];
+        for i in 0..head_len {
+            head[i] = (((value >> (8 * i)) & 0xFF) as u8) ^ HEAD_MASK[i];
         }
+        buf.extend_from_slice(&head[..head_len]);
         buf.extend(data);
         Ok(())
     }
