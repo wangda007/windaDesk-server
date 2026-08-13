@@ -110,11 +110,11 @@ fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>) 
 
     // port check TCP (UDP is hard to check)
     doctor_tcp(server_ip_address, "21114", "API");
-    doctor_tcp(server_ip_address, "21115", "hbbs extra port for nat test");
-    doctor_tcp(server_ip_address, "21116", "hbbs");
-    doctor_tcp(server_ip_address, "21117", "hbbr tcp");
-    doctor_tcp(server_ip_address, "21118", "hbbs websocket");
-    doctor_tcp(server_ip_address, "21119", "hbbr websocket");
+    doctor_tcp(server_ip_address, "52329", "hbbs extra port for nat test");
+    doctor_tcp(server_ip_address, "52330", "hbbs");
+    doctor_tcp(server_ip_address, "52331", "hbbr tcp");
+    doctor_tcp(server_ip_address, "52332", "hbbs websocket");
+    doctor_tcp(server_ip_address, "52333", "hbbr websocket");
 
     // TODO: key check
 }
