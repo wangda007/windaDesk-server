@@ -87,6 +87,26 @@ pub async fn start(port: &str, key: &str) -> ResultType<()> {
     log::info!("Listening on tcp :{}", port);
     let port2 = port + 2;
     log::info!("Listening on websocket :{}", port2);
+    // QUIC relay (UDP): primary relay path; the TCP relay below stays as fallback.
+    let quic_port: u16 = std::env::var("QUIC_PORT")
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(port);
+    match crate::relay_quic::start(
+        format!("0.0.0.0:{quic_port}").parse()?,
+        &key,
+        std::path::Path::new("."),
+    )
+    .await
+    {
+        Ok(endpoint) => {
+            // Keep it alive for the process lifetime.
+            std::mem::forget(endpoint);
+        }
+        Err(err) => {
+            log::error!("Failed to start quic relay on udp :{quic_port}: {err}");
+        }
+    }
     let main_task = async move {
         loop {
             log::info!("Start");
@@ -98,6 +118,16 @@ pub async fn start(port: &str, key: &str) -> ResultType<()> {
         res = main_task => res,
         res = listen_signal => res,
     )
+}
+
+/// Shared with the QUIC relay: same blocklist as the TCP relay.
+pub(crate) async fn is_blocked(ip: &str) -> bool {
+    BLOCKLIST.read().await.get(ip).is_some()
+}
+
+/// Shared with the QUIC relay: per-session bandwidth cap in bit/s.
+pub(crate) fn single_bandwidth() -> usize {
+    SINGLE_BANDWIDTH.load(Ordering::SeqCst)
 }
 
 fn check_params() {

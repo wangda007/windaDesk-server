@@ -1,5 +1,6 @@
 use clap::App;
 mod common;
+mod relay_quic;
 mod relay_server;
 use flexi_logger::*;
 use hbb_common::{config::RELAY_PORT, ResultType};
