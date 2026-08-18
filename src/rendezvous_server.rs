@@ -14,6 +14,7 @@ use hbb_common::{
         stream::{SplitSink, StreamExt},
     },
     log,
+    obf_handshake::{self, NonceCache, ServerGreeting},
     protobuf::{Message as _, MessageField},
     rendezvous_proto::{
         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
@@ -51,6 +52,72 @@ enum Data {
 }
 
 const REG_TIMEOUT: i32 = 30_000;
+
+lazy_static::lazy_static! {
+    /// W1-0b: 进程级 nonce 防重放缓存，跨连接检测混淆握手首帧重放。
+    static ref OBF_REPLAY: Mutex<NonceCache> = Mutex::new(NonceCache::default());
+}
+
+/// W1-0b: 首帧混淆握手对连接的处置。
+enum ObfAction {
+    /// 合法 Hello：回 Welcome 外壳，本帧不再进入 protobuf 处理。
+    Welcome(Vec<u8>),
+    /// 关闭连接，可选先回一帧（例如 UpgradeRequired）。
+    Close(Option<Vec<u8>>),
+    /// 本帧按原有明文 protobuf 协议继续处理。
+    PassThrough,
+}
+
+/// W1-0b: 现有 TCP 连接上的首帧混淆握手判定器。
+///
+/// 混淆外壳只占用连接的**第一帧**，与后续 `RendezvousMessage` 共用同一套
+/// `BytesCodec` 帧边界，因此既不会被 `parse_from_bytes` 误解析，也不改动
+/// 之后的 token / 签名 / `set_key` 逻辑。
+struct ObfFirstFrame {
+    psk: Option<Vec<u8>>,
+    pending: bool,
+}
+
+impl ObfFirstFrame {
+    fn new(key: &str) -> Self {
+        let psk = if obf_handshake::wire_enabled() {
+            obf_handshake::derive_psk(key)
+        } else {
+            None
+        };
+        Self {
+            pending: psk.is_some(),
+            psk,
+        }
+    }
+
+    #[inline]
+    fn pending(&self) -> bool {
+        self.pending
+    }
+
+    async fn judge(&mut self, bytes: &[u8]) -> ObfAction {
+        self.pending = false;
+        let Some(psk) = self.psk.as_deref() else {
+            return ObfAction::PassThrough;
+        };
+        let strict = obf_handshake::strict_enabled();
+        let greeting = {
+            let mut cache = OBF_REPLAY.lock().await;
+            obf_handshake::server_first_frame(psk, bytes, &mut cache, strict)
+        };
+        match greeting {
+            ServerGreeting::Hello(_) => ObfAction::Welcome(obf_handshake::welcome_frame(psk)),
+            ServerGreeting::Upgrade => {
+                ObfAction::Close(Some(obf_handshake::upgrade_required_frame(psk)))
+            }
+            // 坏 MAC / 重放：静默丢弃，不给探测者任何可区分的响应。
+            ServerGreeting::Drop => ObfAction::Close(None),
+            ServerGreeting::Legacy => ObfAction::PassThrough,
+        }
+    }
+}
+
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
@@ -98,7 +165,8 @@ impl RendezvousServer {
     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
         let (key, sk) = Self::get_server_sk(key);
         let nat_port = port - 1;
-        let ws_port = port + 2;
+        // WindaDesk 端口方案：WS rendezvous = rendezvous + 4（默认 52334）。
+        let ws_port = port + 4;
         let pm = PeerMap::new().await?;
         log::info!("serial={}", serial);
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
@@ -1008,6 +1076,20 @@ impl RendezvousServer {
         }
     }
 
+    /// W1-0b: 直接发送一帧原始字节（混淆握手外壳，不是 protobuf 消息）。
+    async fn send_bytes_to_sink(sink: &mut Option<Sink>, bytes: Vec<u8>) {
+        if let Some(sink) = sink.as_mut() {
+            match sink {
+                Sink::TcpStream(s) => {
+                    allow_err!(s.send(Bytes::from(bytes)).await);
+                }
+                Sink::Ws(ws) => {
+                    allow_err!(ws.send(tungstenite::Message::Binary(bytes)).await);
+                }
+            }
+        }
+    }
+
     #[inline]
     async fn send_to_tcp_sync(
         &mut self,
@@ -1375,7 +1457,26 @@ impl RendezvousServer {
         } else {
             let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
             sink = Some(Sink::TcpStream(a));
+            // W1-0b: 首帧混淆握手状态。只有第一帧参与判定，之后一律按原
+            // protobuf 协议处理，因此不会给每帧带来额外开销或误判。
+            let mut obf = ObfFirstFrame::new(key);
             while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
+                if obf.pending() {
+                    match obf.judge(&bytes).await {
+                        ObfAction::Welcome(frame) => {
+                            Self::send_bytes_to_sink(&mut sink, frame).await;
+                            continue;
+                        }
+                        ObfAction::Close(frame) => {
+                            if let Some(frame) = frame {
+                                Self::send_bytes_to_sink(&mut sink, frame).await;
+                            }
+                            break;
+                        }
+                        // 灰度期旧客户端明文首帧：直接落到原有处理流程。
+                        ObfAction::PassThrough => {}
+                    }
+                }
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
                 }

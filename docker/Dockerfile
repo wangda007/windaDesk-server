@@ -15,7 +15,7 @@ COPY rootfs /
 ENV RELAY=relay.example.com
 ENV ENCRYPTED_ONLY=0
 
-EXPOSE 52329 52330 52330/udp 52331 52332 52333
+EXPOSE 52329 52330 52330/udp 52331 52334 52335
 
 HEALTHCHECK --interval=10s --timeout=5s CMD /usr/bin/healthcheck.sh
 

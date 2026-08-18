@@ -11,7 +11,7 @@ services:
       - 52329:52329
       - 52330:52330
       - 52330:52330/udp
-      - 52332:52332
+      - 52334:52334
     image: rustdesk/rustdesk-server:latest
     command: hbbs -r rustdesk.example.com:52331
     volumes:
@@ -26,7 +26,7 @@ services:
     container_name: hbbr
     ports:
       - 52331:52331
-      - 52333:52333
+      - 52335:52335
     image: rustdesk/rustdesk-server:latest
     command: hbbr
     volumes:

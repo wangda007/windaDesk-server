@@ -113,8 +113,8 @@ fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>) 
     doctor_tcp(server_ip_address, "52329", "hbbs extra port for nat test");
     doctor_tcp(server_ip_address, "52330", "hbbs");
     doctor_tcp(server_ip_address, "52331", "hbbr tcp");
-    doctor_tcp(server_ip_address, "52332", "hbbs websocket");
-    doctor_tcp(server_ip_address, "52333", "hbbr websocket");
+    doctor_tcp(server_ip_address, "52334", "hbbs websocket");
+    doctor_tcp(server_ip_address, "52335", "hbbr websocket");
 
     // TODO: key check
 }

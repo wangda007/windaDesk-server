@@ -6,6 +6,7 @@ use hbb_common::{
     bytes::{Bytes, BytesMut},
     futures_util::{sink::SinkExt, stream::StreamExt},
     log,
+    obf_handshake::{self, NonceCache, ServerGreeting},
     protobuf::Message as _,
     rendezvous_proto::*,
     sleep,
@@ -36,6 +37,8 @@ lazy_static::lazy_static! {
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
+    // W1-0b: 进程级 nonce 防重放缓存，跨连接检测混淆握手首帧重放。
+    static ref OBF_REPLAY: Mutex<NonceCache> = Mutex::new(NonceCache::default());
 }
 
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
@@ -85,7 +88,8 @@ pub async fn start(port: &str, key: &str) -> ResultType<()> {
     );
     let port: u16 = port.parse()?;
     log::info!("Listening on tcp :{}", port);
-    let port2 = port + 2;
+    // WindaDesk 端口方案：WS relay = relay + 4（默认 52335）。
+    let port2 = port + 4;
     log::info!("Listening on websocket :{}", port2);
     // QUIC relay (UDP): primary relay path; the TCP relay below stays as fallback.
     let quic_port: u16 = std::env::var("QUIC_PORT")
@@ -457,9 +461,62 @@ async fn make_pair(
     Ok(())
 }
 
+/// W1-0b: 服务端首帧混淆握手（hbbr）。
+///
+/// 返回 `Some(bytes)`：应作为 protobuf `RequestRelay` 继续解析的帧；
+/// 返回 `None`：连接应关闭（要求升级 / 重放 / strict 下的明文或坏 MAC）。
+///
+/// WS 通道自带 TLS、帧特征不同，且 `key` 为空（无共享秘密）时直接放行原首帧；
+/// 灰度期（非 strict）对旧客户端明文首帧按原协议处理，保证向后兼容。
+async fn obf_first_frame<S: StreamTrait>(
+    stream: &mut S,
+    key: &str,
+    first: BytesMut,
+) -> Option<BytesMut> {
+    if stream.is_ws() || key.is_empty() || !obf_handshake::wire_enabled() {
+        return Some(first);
+    }
+    let Some(psk) = obf_handshake::derive_psk(key) else {
+        return Some(first);
+    };
+    let strict = obf_handshake::strict_enabled();
+    let greeting = {
+        let mut cache = OBF_REPLAY.lock().await;
+        obf_handshake::server_first_frame(&psk, &first, &mut cache, strict)
+    };
+    match greeting {
+        ServerGreeting::Hello(_) => {
+            allow_err!(
+                stream
+                    .send_raw(Bytes::from(obf_handshake::welcome_frame(&psk)))
+                    .await
+            );
+            match timeout(30_000, stream.recv()).await {
+                Ok(Some(Ok(next))) => Some(next),
+                _ => None,
+            }
+        }
+        ServerGreeting::Upgrade => {
+            allow_err!(
+                stream
+                    .send_raw(Bytes::from(obf_handshake::upgrade_required_frame(&psk)))
+                    .await
+            );
+            None
+        }
+        ServerGreeting::Drop => None,
+        ServerGreeting::Legacy => Some(first),
+    }
+}
+
 async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
     let mut stream = stream;
-    if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
+    if let Ok(Some(Ok(first))) = timeout(30_000, stream.recv()).await {
+        // W1-0b: 首帧混淆握手。WS 通道自带 TLS 且帧特征不同，仅对 raw TCP 生效。
+        let bytes = match obf_first_frame(&mut stream, key, first).await {
+            Some(b) => b,
+            None => return,
+        };
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
             if let Some(rendezvous_message::Union::RequestRelay(rf)) = msg_in.union {
                 if !key.is_empty() && rf.licence_key != key {

@@ -227,8 +227,8 @@ pub fn open(
         return Err(HandshakeError::VersionMismatch { got: proto_version });
     }
 
-    let msg_type = MsgType::from_u16(msg_type_raw)
-        .ok_or(HandshakeError::BadMsgType { got: msg_type_raw })?;
+    let msg_type =
+        MsgType::from_u16(msg_type_raw).ok_or(HandshakeError::BadMsgType { got: msg_type_raw })?;
 
     // 防重放：MAC 通过后再登记，避免被无效包污染缓存。
     if let Some(cache) = replay {
@@ -323,6 +323,150 @@ impl Default for NonceCache {
     }
 }
 
+// ===================== W1-0b 接线层：接入既有 TCP 握手入口 =====================
+//
+// 设计要点：
+// - 复用既有 TCP 连接与既有 `BytesCodec` 帧边界，混淆外壳作为**首帧**独立发送，
+//   不与后续 protobuf `RendezvousMessage` 帧混在一起，因此不会破坏既有解析；
+// - PSK 由部署双方已经共享的服务器密钥派生，无需新增配置项；
+// - 服务端对首帧做防重放（`NonceCache`）与版本闸门；
+// - 未启用（无 key）或对端为旧端时自动退回明文首帧，保证灰度期可互通。
+
+/// PSK 域分隔标签，避免与服务器密钥的其他用途复用同一份密钥材料。
+const PSK_LABEL: &[u8] = b"windadesk-obf-handshake-v1";
+
+/// 由部署共享的服务器密钥派生握手 PSK。
+///
+/// 返回 `None` 表示该部署未配置 key（或显式关闭鉴权），此时不启用混淆握手——
+/// 没有共享秘密可用，强行启用只会让双方都连不上。
+pub fn derive_psk(key: &str) -> Option<Vec<u8>> {
+    let key = key.trim();
+    if key.is_empty() || key == "-" || key == "_" {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(PSK_LABEL);
+    h.update(key.as_bytes());
+    Some(h.finalize().to_vec())
+}
+
+/// 问候负载长度。定长 + 全随机内容：既不泄露明文特征，也不让长度本身成为指纹。
+pub const GREETING_PAYLOAD_LEN: usize = 16;
+
+/// 生成问候负载（全随机填充）。会话参数协商仍走既有 protobuf 消息，
+/// 这里只需保证外壳长度固定且内容不可预测。
+pub fn greeting_payload() -> Vec<u8> {
+    let mut p = Vec::with_capacity(GREETING_PAYLOAD_LEN);
+    while p.len() < GREETING_PAYLOAD_LEN {
+        p.extend_from_slice(&rand_nonce());
+    }
+    p.truncate(GREETING_PAYLOAD_LEN);
+    p
+}
+
+/// 接线层开关：默认开启；部署灰度期可用 `WINDADESK_OBF=0` 临时关闭客户端外壳。
+pub fn wire_enabled() -> bool {
+    !matches!(
+        std::env::var("WINDADESK_OBF").ok().as_deref(),
+        Some("0") | Some("off") | Some("false")
+    )
+}
+
+/// 服务端 strict 模式开关：`WINDADESK_OBF_STRICT=1` 时不再接受明文首帧。
+/// 两端全部升级完成后应打开，彻底移除明文首帧这条可指纹路径。
+pub fn strict_enabled() -> bool {
+    matches!(
+        std::env::var("WINDADESK_OBF_STRICT").ok().as_deref(),
+        Some("1") | Some("on") | Some("true") | Some("Y") | Some("y")
+    )
+}
+
+/// 等待对端握手回帧的超时（毫秒）。
+pub const HANDSHAKE_TIMEOUT_MS: u64 = 6_000;
+
+/// 服务端对首帧的判定结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerGreeting {
+    /// 首帧是合法 `Hello`，应回 `Welcome` 后继续按既有协议处理后续帧。
+    Hello(Opened),
+    /// 版本不匹配：回 `UpgradeRequired` 后断开。
+    Upgrade,
+    /// 静默丢弃并断开，不回任何可探测信息（MAC 错 / 重放 / 非法类型）。
+    Drop,
+    /// 首帧不是混淆外壳：按旧端明文 protobuf 帧处理（灰度兼容）。
+    Legacy,
+}
+
+/// 服务端判定首帧。
+///
+/// `strict` 为 `true` 时不再接受明文首帧——两端都升级完成后应打开，
+/// 否则旧端首帧会被识别为 `Legacy` 而继续放行。
+pub fn server_first_frame(
+    psk: &[u8],
+    buf: &[u8],
+    replay: &mut NonceCache,
+    strict: bool,
+) -> ServerGreeting {
+    match open(psk, buf, Some(replay)) {
+        Ok(opened) => match opened.msg_type {
+            MsgType::Hello => ServerGreeting::Hello(opened),
+            // 客户端不应主动发这些类型，视为探测。
+            _ => ServerGreeting::Drop,
+        },
+        Err(HandshakeError::VersionMismatch { .. }) => ServerGreeting::Upgrade,
+        Err(HandshakeError::Replay) | Err(HandshakeError::BadMsgType { .. }) => {
+            ServerGreeting::Drop
+        }
+        // MAC 校验失败/长度不足既可能是旧端明文首帧，也可能是探测流量：
+        // 灰度期按旧端放行，strict 模式下静默丢弃。
+        Err(HandshakeError::BadMac) | Err(HandshakeError::TooShort) => {
+            if strict {
+                ServerGreeting::Drop
+            } else {
+                ServerGreeting::Legacy
+            }
+        }
+    }
+}
+
+/// 服务端回给客户端的 `Welcome` 外壳字节。
+pub fn welcome_frame(psk: &[u8]) -> Vec<u8> {
+    seal(psk, MsgType::Welcome, &greeting_payload())
+}
+
+/// 服务端回给客户端的 `UpgradeRequired` 外壳字节。
+pub fn upgrade_required_frame(psk: &[u8]) -> Vec<u8> {
+    seal(psk, MsgType::UpgradeRequired, &greeting_payload())
+}
+
+/// 客户端首帧 `Hello` 外壳字节。
+pub fn hello_frame(psk: &[u8]) -> Vec<u8> {
+    seal(psk, MsgType::Hello, &greeting_payload())
+}
+
+/// 客户端对服务端回帧的判定结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientGreeting {
+    /// 服务端已接受混淆握手。
+    Welcome,
+    /// 服务端要求升级客户端。
+    UpgradeRequired,
+    /// 回帧不是混淆外壳：对端为旧服务端，退回明文路径。
+    Legacy,
+}
+
+/// 客户端判定服务端回帧。客户端不做防重放（单次连接内没有重放面）。
+pub fn client_reply_frame(psk: &[u8], buf: &[u8]) -> ClientGreeting {
+    match open(psk, buf, None) {
+        Ok(opened) if opened.msg_type == MsgType::Welcome => ClientGreeting::Welcome,
+        Ok(opened) if opened.msg_type == MsgType::UpgradeRequired => {
+            ClientGreeting::UpgradeRequired
+        }
+        Err(HandshakeError::VersionMismatch { .. }) => ClientGreeting::UpgradeRequired,
+        _ => ClientGreeting::Legacy,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +531,110 @@ mod tests {
         assert_eq!(
             open(PSK, &sealed, Some(&mut cache)),
             Err(HandshakeError::Replay)
+        );
+    }
+
+    #[test]
+    fn psk_derivation() {
+        assert!(derive_psk("").is_none());
+        assert!(derive_psk(" ").is_none());
+        assert!(derive_psk("-").is_none());
+        assert!(derive_psk("_").is_none());
+        let a = derive_psk("server-pub-key").unwrap();
+        let b = derive_psk("server-pub-key").unwrap();
+        let c = derive_psk("other-pub-key").unwrap();
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 32);
+        // PSK 不得等于原始 key 字节，必须经过域分隔派生。
+        assert_ne!(a, b"server-pub-key".to_vec());
+    }
+
+    #[test]
+    fn greeting_payload_is_fixed_len_and_random() {
+        let a = greeting_payload();
+        let b = greeting_payload();
+        assert_eq!(a.len(), GREETING_PAYLOAD_LEN);
+        assert_eq!(b.len(), GREETING_PAYLOAD_LEN);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn server_accepts_hello_and_rejects_replay() {
+        let psk = derive_psk("shared-key").unwrap();
+        let mut cache = NonceCache::default();
+        let hello = hello_frame(&psk);
+        match server_first_frame(&psk, &hello, &mut cache, true) {
+            ServerGreeting::Hello(o) => assert_eq!(o.msg_type, MsgType::Hello),
+            other => panic!("expected Hello, got {:?}", other),
+        }
+        assert_eq!(
+            server_first_frame(&psk, &hello, &mut cache, true),
+            ServerGreeting::Drop
+        );
+    }
+
+    #[test]
+    fn server_treats_plain_protobuf_first_frame_as_legacy() {
+        let psk = derive_psk("shared-key").unwrap();
+        let mut cache = NonceCache::default();
+        // 一段任意明文（模拟旧端的 protobuf 首帧）。
+        let plain = vec![0x0au8; 64];
+        assert_eq!(
+            server_first_frame(&psk, &plain, &mut cache, false),
+            ServerGreeting::Legacy
+        );
+        // strict 模式下同一帧被静默丢弃。
+        assert_eq!(
+            server_first_frame(&psk, &plain, &mut cache, true),
+            ServerGreeting::Drop
+        );
+    }
+
+    #[test]
+    fn server_asks_upgrade_on_version_mismatch() {
+        let psk = derive_psk("shared-key").unwrap();
+        let mut cache = NonceCache::default();
+        let old = seal_with_nonce(&psk, PROTO_VERSION + 1, MsgType::Hello, b"x", rand_nonce());
+        assert_eq!(
+            server_first_frame(&psk, &old, &mut cache, false),
+            ServerGreeting::Upgrade
+        );
+    }
+
+    #[test]
+    fn wrong_psk_first_frame_is_dropped_in_strict_mode() {
+        let psk = derive_psk("shared-key").unwrap();
+        let other = derive_psk("wrong-key").unwrap();
+        let mut cache = NonceCache::default();
+        let hello = hello_frame(&other);
+        assert_eq!(
+            server_first_frame(&psk, &hello, &mut cache, true),
+            ServerGreeting::Drop
+        );
+    }
+
+    #[test]
+    fn client_round_trip_against_server_helpers() {
+        let psk = derive_psk("shared-key").unwrap();
+        let mut cache = NonceCache::default();
+        let hello = hello_frame(&psk);
+        assert!(matches!(
+            server_first_frame(&psk, &hello, &mut cache, true),
+            ServerGreeting::Hello(_)
+        ));
+        assert_eq!(
+            client_reply_frame(&psk, &welcome_frame(&psk)),
+            ClientGreeting::Welcome
+        );
+        assert_eq!(
+            client_reply_frame(&psk, &upgrade_required_frame(&psk)),
+            ClientGreeting::UpgradeRequired
+        );
+        // 旧服务端的明文回帧 -> Legacy。
+        assert_eq!(
+            client_reply_frame(&psk, &vec![0x0au8; 32]),
+            ClientGreeting::Legacy
         );
     }
 }

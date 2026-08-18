@@ -104,13 +104,13 @@ pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];
 pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
 
 // W1-0: 端口基线从 RustDesk 原生 21115–21119 段整体迁移到 52330+，
-// 避开被广泛指纹化/封禁的公开端口段。偏移关系保持不变（relay = base+1，
-// ws = base+2，ws relay = base+3，nat = base-1），因此仅需平移基准端口。
+// 避开被广泛指纹化/封禁的公开端口段。TCP 偏移保持不变（relay = base+1，
+// nat = base-1）；WS 号段按 WindaDesk 方案定为 base+4 / base+5，与 TCP 段留出间隔。
 pub const PORT_BASE: i32 = 52330;
 pub const RENDEZVOUS_PORT: i32 = PORT_BASE; // 52330
 pub const RELAY_PORT: i32 = PORT_BASE + 1; // 52331
-pub const WS_RENDEZVOUS_PORT: i32 = PORT_BASE + 2; // 52332
-pub const WS_RELAY_PORT: i32 = PORT_BASE + 3; // 52333
+pub const WS_RENDEZVOUS_PORT: i32 = PORT_BASE + 4; // 52334
+pub const WS_RELAY_PORT: i32 = PORT_BASE + 5; // 52335
 
 macro_rules! serde_field_string {
     ($default_func:ident, $de_func:ident, $default_expr:expr) => {
