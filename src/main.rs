@@ -13,6 +13,8 @@ fn main() -> ResultType<()> {
         .format(opt_format)
         .write_mode(WriteMode::Async)
         .start()?;
+    // init.conf (next to the executable) provides DB_URL / KEY / RELAY-SERVERS.
+    init_config::load(true);
     let args = format!(
         "-c --config=[FILE] +takes_value 'Sets a custom config file'
         -p, --port=[NUMBER(default={RENDEZVOUS_PORT})] 'Sets the listening port'

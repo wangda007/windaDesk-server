@@ -83,6 +83,7 @@ impl Database {
             opt = opt.ssl_mode(MySqlSslMode::Disabled);
         }
         opt.log_statements(log::LevelFilter::Debug);
+        Self::ensure_database(url).await;
         let mut pool = None;
         for i in 0..CONNECT_RETRIES {
             match MySqlPoolOptions::new()
@@ -125,6 +126,65 @@ impl Database {
         db.ensure_deleted_at_column().await;
         db.spawn_keepalive();
         Ok(db)
+    }
+
+    // Creates the database itself when missing (replaces init_mysql.sql), so
+    // a fresh MySQL only needs an account with CREATE privilege. Failures are
+    // only logged: the database may already exist or the account may lack
+    // CREATE, in which case the normal pool connection below decides.
+    async fn ensure_database(url: &str) {
+        let Some(scheme_end) = url.find("://") else {
+            return;
+        };
+        let Some(slash) = url[scheme_end + 3..].find('/') else {
+            return;
+        };
+        let server_url = &url[..scheme_end + 3 + slash];
+        let db_name = url[scheme_end + 3 + slash + 1..]
+            .split('?')
+            .next()
+            .unwrap_or_default();
+        if db_name.is_empty()
+            || !db_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        {
+            log::warn!("Skip auto-creating database, invalid name: {}", db_name);
+            return;
+        }
+        let opt = match MySqlConnectOptions::from_str(server_url) {
+            Ok(mut opt) => {
+                if !url.contains("ssl-mode") {
+                    opt = opt.ssl_mode(MySqlSslMode::Disabled);
+                }
+                opt
+            }
+            Err(err) => {
+                log::warn!("Skip auto-creating database: {}", err);
+                return;
+            }
+        };
+        match opt.connect().await {
+            Ok(mut conn) => {
+                match sqlx::query(&format!(
+                    "create database if not exists `{}` default character set utf8mb4",
+                    db_name
+                ))
+                .execute(&mut conn)
+                .await
+                {
+                    Ok(_) => log::info!("Database `{}` is ready", db_name),
+                    Err(err) => log::warn!("Cannot auto-create database `{}`: {}", db_name, err),
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "Cannot connect to MySQL server ({}) to auto-create database: {}",
+                    mask_db_url(server_url),
+                    err
+                );
+            }
+        }
     }
 
     // Periodic ping so even a fully idle pool never hands out a connection
