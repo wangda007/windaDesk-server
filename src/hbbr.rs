@@ -1,8 +1,10 @@
 use clap::App;
 mod common;
+mod ports_config;
 mod relay_server;
+use common::get_env_port;
 use flexi_logger::*;
-use hbb_common::{config::RELAY_PORT, ResultType};
+use hbb_common::{log, ResultType};
 use relay_server::*;
 mod version;
 
@@ -13,7 +15,7 @@ fn main() -> ResultType<()> {
         .write_mode(WriteMode::Async)
         .start()?;
     let args = format!(
-        "-p, --port=[NUMBER(default={RELAY_PORT})] 'Sets the listening port'
+        "-p, --port=[NUMBER] 'Sets the listening port (default: [hbbr] port in ports.conf)'
         -k, --key=[KEY] 'Only allow the client with the same key'
         ",
     );
@@ -28,15 +30,21 @@ fn main() -> ResultType<()> {
             section.iter().for_each(|(k, v)| std::env::set_var(k, v));
         }
     }
-    let mut port = RELAY_PORT;
-    if let Ok(v) = std::env::var("PORT") {
-        let v: i32 = v.parse().unwrap_or_default();
-        if v > 0 {
-            port = v + 1;
-        }
-    }
+    log::info!("Ports config: {}", ports_config::get_status());
+    // 优先级：-p > ports.conf > .env 的 PORT(hbbs 端口)+1 > 官方默认
+    let cli_port = matches
+        .value_of("port")
+        .map(|p| p.parse::<i32>())
+        .transpose()?;
+    let (port, source) = ports_config::resolve(
+        cli_port,
+        ports_config::hbbr_port_from_file(),
+        get_env_port("PORT").map(|p| p + 1),
+        ports_config::hbbr_port(),
+    );
+    log::info!("hbbr port {} (from {})", port, source);
     start(
-        matches.value_of("port").unwrap_or(&port.to_string()),
+        &port.to_string(),
         matches
             .value_of("key")
             .unwrap_or(&std::env::var("KEY").unwrap_or_default()),

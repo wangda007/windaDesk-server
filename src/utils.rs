@@ -1,3 +1,5 @@
+mod ports_config;
+
 use dns_lookup::{lookup_addr, lookup_host};
 use hbb_common::{bail, ResultType};
 use sodiumoxide::crypto::sign;
@@ -72,7 +74,7 @@ fn validate_keypair(pk: &str, sk: &str) -> ResultType<()> {
     Ok(())
 }
 
-fn doctor_tcp(address: std::net::IpAddr, port: &str, desc: &str) {
+fn doctor_tcp(address: std::net::IpAddr, port: i32, desc: &str) {
     let start = std::time::Instant::now();
     let conn = format!("{address}:{port}");
     if let Ok(_stream) = TcpStream::connect(conn.as_str()) {
@@ -108,13 +110,15 @@ fn doctor_ip(server_ip_address: std::net::IpAddr, server_address: Option<&str>) 
 
     // TODO: ICMP ping?
 
-    // port check TCP (UDP is hard to check)
-    doctor_tcp(server_ip_address, "21114", "API");
-    doctor_tcp(server_ip_address, "21115", "hbbs extra port for nat test");
-    doctor_tcp(server_ip_address, "21116", "hbbs");
-    doctor_tcp(server_ip_address, "21117", "hbbr tcp");
-    doctor_tcp(server_ip_address, "21118", "hbbs websocket");
-    doctor_tcp(server_ip_address, "21119", "hbbr websocket");
+    // port check TCP (UDP is hard to check); ports come from ports.conf (official defaults)
+    let hbbs = ports_config::hbbs_port();
+    let hbbr = ports_config::hbbr_port();
+    doctor_tcp(server_ip_address, ports_config::api_port(), "API");
+    doctor_tcp(server_ip_address, hbbs - 1, "hbbs extra port for nat test");
+    doctor_tcp(server_ip_address, hbbs, "hbbs");
+    doctor_tcp(server_ip_address, hbbr, "hbbr tcp");
+    doctor_tcp(server_ip_address, hbbs + 2, "hbbs websocket");
+    doctor_tcp(server_ip_address, hbbr + 2, "hbbr websocket");
 
     // TODO: key check
 }

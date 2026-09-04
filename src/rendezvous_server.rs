@@ -1,6 +1,7 @@
 use crate::common::*;
 use crate::jwt;
 use crate::license;
+use crate::ports_config;
 use crate::security_config;
 use crate::peer::*;
 use hbb_common::{
@@ -1466,7 +1467,7 @@ async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
     for x in rs0.iter() {
         let mut host = x.to_owned();
         if !host.contains(':') {
-            host = format!("{}:{}", host, config::RELAY_PORT);
+            host = format!("{}:{}", host, ports_config::hbbr_port());
         }
         let rs = rs.clone();
         let x = x.clone();

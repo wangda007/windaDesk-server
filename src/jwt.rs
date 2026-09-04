@@ -1,4 +1,4 @@
-use crate::security_config;
+use crate::{ports_config, security_config};
 use hbb_common::log;
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use once_cell::sync::Lazy;
@@ -10,17 +10,23 @@ use std::env;
 pub static SECRET: Lazy<String> =
     Lazy::new(|| env::var("RUSTDESK_API_JWT_KEY").unwrap_or_else(|_| "".to_string()));
 
-/// API 服务器地址，从环境变量 RUSTDESK_API_SERVER 读取
+/// API 服务器地址，从环境变量 RUSTDESK_API_SERVER 读取，未设置时用 ports.conf 的 [hbbs] api_port
 /// 用于调用 API 检查用户权限
-pub static API_SERVER: Lazy<String> =
-    Lazy::new(|| env::var("RUSTDESK_API_SERVER").unwrap_or_else(|_| "http://127.0.0.1:21114".to_string()));
+pub static API_SERVER: Lazy<String> = Lazy::new(|| {
+    env::var("RUSTDESK_API_SERVER")
+        .unwrap_or_else(|_| format!("http://127.0.0.1:{}", ports_config::api_port()))
+});
 
 pub fn init_check_remote_permission() {
     // 从 security.conf 读取配置
     security_config::init();
     log::info!(
         "Remote permission check: {}, API server: {}",
-        if security_config::check_remote_permission() { "enabled" } else { "disabled" },
+        if security_config::check_remote_permission() {
+            "enabled"
+        } else {
+            "disabled"
+        },
         *API_SERVER
     );
 }
@@ -84,10 +90,10 @@ impl std::fmt::Display for JwtError {
 }
 
 /// 验证 JWT token
-/// 
+///
 /// # Arguments
 /// * `token` - JWT token 字符串
-/// 
+///
 /// # Returns
 /// * `Ok(Claims)` - 验证成功，返回解析后的 Claims
 /// * `Err(JwtError)` - 验证失败，返回具体错误类型
@@ -102,15 +108,21 @@ pub fn verify_token(token: &str) -> Result<Claims, JwtError> {
         // 尝试解析 token（不验证签名）
         let mut validation = Validation::new(Algorithm::HS256);
         validation.insecure_disable_signature_validation();
-        
+
         match decode::<Claims>(token, &DecodingKey::from_secret(b""), &validation) {
             Ok(token_data) => {
                 let now = chrono::Utc::now().timestamp() as usize;
                 if token_data.claims.exp > now {
-                    log::debug!("Token valid (no signature check), user_id: {}", token_data.claims.get_user_id());
+                    log::debug!(
+                        "Token valid (no signature check), user_id: {}",
+                        token_data.claims.get_user_id()
+                    );
                     Ok(token_data.claims)
                 } else {
-                    log::warn!("Token expired for user_id: {}", token_data.claims.get_user_id());
+                    log::warn!(
+                        "Token expired for user_id: {}",
+                        token_data.claims.get_user_id()
+                    );
                     Err(JwtError::Expired)
                 }
             }
@@ -122,36 +134,43 @@ pub fn verify_token(token: &str) -> Result<Claims, JwtError> {
     } else {
         // 正常验证 JWT
         let validation = Validation::new(Algorithm::HS256);
-        
-        match decode::<Claims>(token, &DecodingKey::from_secret(SECRET.as_bytes()), &validation) {
+
+        match decode::<Claims>(
+            token,
+            &DecodingKey::from_secret(SECRET.as_bytes()),
+            &validation,
+        ) {
             Ok(token_data) => {
                 let now = chrono::Utc::now().timestamp() as usize;
                 if token_data.claims.exp > now {
-                    log::debug!("Token valid, user_id: {}, sub: {}", 
-                        token_data.claims.get_user_id(), 
-                        token_data.claims.sub);
+                    log::debug!(
+                        "Token valid, user_id: {}, sub: {}",
+                        token_data.claims.get_user_id(),
+                        token_data.claims.sub
+                    );
                     Ok(token_data.claims)
                 } else {
-                    log::warn!("Token expired for user_id: {}", token_data.claims.get_user_id());
+                    log::warn!(
+                        "Token expired for user_id: {}",
+                        token_data.claims.get_user_id()
+                    );
                     Err(JwtError::Expired)
                 }
             }
-            Err(e) => {
-                match e.kind() {
-                    jsonwebtoken::errors::ErrorKind::ExpiredSignature => {
-                        log::warn!("Token expired");
-                        Err(JwtError::Expired)
-                    }
-                    jsonwebtoken::errors::ErrorKind::InvalidSignature => {
-                        log::warn!("Token signature invalid");
-                        Err(JwtError::SignatureInvalid)
-                    }
-                    _ => {
-                        log::error!("Token verification failed: {}", e);
-                        Err(JwtError::InvalidToken)
-                    }
+            Err(e) => match e.kind() {
+                jsonwebtoken::errors::ErrorKind::ExpiredSignature => {
+                    log::warn!("Token expired");
+                    Err(JwtError::Expired)
                 }
-            }
+                jsonwebtoken::errors::ErrorKind::InvalidSignature => {
+                    log::warn!("Token signature invalid");
+                    Err(JwtError::SignatureInvalid)
+                }
+                _ => {
+                    log::error!("Token verification failed: {}", e);
+                    Err(JwtError::InvalidToken)
+                }
+            },
         }
     }
 }
@@ -195,7 +214,8 @@ pub async fn check_user_remote_permission(user_id: u32) -> Result<bool, String> 
     let url = format!("{}/api/check-remote", *API_SERVER);
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
-        .build() {
+        .build()
+    {
         Ok(c) => c,
         Err(e) => {
             log::error!("Failed to create HTTP client: {}", e);
@@ -208,22 +228,29 @@ pub async fn check_user_remote_permission(user_id: u32) -> Result<bool, String> 
     });
 
     match client.post(&url).json(&body).send().await {
-        Ok(resp) => {
-            match resp.json::<CheckRemoteResponse>().await {
-                Ok(data) => {
-                    if !data.error.is_empty() {
-                        log::warn!("Check remote permission error for user {}: {}", user_id, data.error);
-                        return Err(data.error);
-                    }
-                    log::info!("User {} ({}) remote permission: {}", user_id, data.username, data.allowed);
-                    Ok(data.allowed)
+        Ok(resp) => match resp.json::<CheckRemoteResponse>().await {
+            Ok(data) => {
+                if !data.error.is_empty() {
+                    log::warn!(
+                        "Check remote permission error for user {}: {}",
+                        user_id,
+                        data.error
+                    );
+                    return Err(data.error);
                 }
-                Err(e) => {
-                    log::error!("Failed to parse check-remote response: {}", e);
-                    Err(format!("Parse error: {}", e))
-                }
+                log::info!(
+                    "User {} ({}) remote permission: {}",
+                    user_id,
+                    data.username,
+                    data.allowed
+                );
+                Ok(data.allowed)
             }
-        }
+            Err(e) => {
+                log::error!("Failed to parse check-remote response: {}", e);
+                Err(format!("Parse error: {}", e))
+            }
+        },
         Err(e) => {
             log::error!("Failed to call check-remote API: {}", e);
             Err(format!("API call failed: {}", e))
@@ -254,7 +281,10 @@ pub struct PeerStatusResult {
 /// 调用 Java API 的 /api/check-peer-status 接口
 /// target_id: 被控端设备ID
 /// source_id: 控制端设备ID（可选）
-pub async fn check_peer_status(target_id: &str, source_id: Option<&str>) -> Result<PeerStatusResult, String> {
+pub async fn check_peer_status(
+    target_id: &str,
+    source_id: Option<&str>,
+) -> Result<PeerStatusResult, String> {
     if !is_remote_check_enabled() {
         return Ok(PeerStatusResult {
             target_allowed: true,
@@ -267,7 +297,8 @@ pub async fn check_peer_status(target_id: &str, source_id: Option<&str>) -> Resu
     let url = format!("{}/api/check-peer-status", *API_SERVER);
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
-        .build() {
+        .build()
+    {
         Ok(c) => c,
         Err(e) => {
             log::error!("Failed to create HTTP client: {}", e);
@@ -283,26 +314,27 @@ pub async fn check_peer_status(target_id: &str, source_id: Option<&str>) -> Resu
     }
 
     match client.post(&url).json(&body).send().await {
-        Ok(resp) => {
-            match resp.json::<CheckPeerStatusResponse>().await {
-                Ok(data) => {
-                    log::info!(
-                        "Check peer status: target={} allowed={}, source={:?} allowed={}",
-                        target_id, data.target_allowed, source_id, data.source_allowed
-                    );
-                    Ok(PeerStatusResult {
-                        target_allowed: data.target_allowed,
-                        source_allowed: data.source_allowed,
-                        target_error: data.target_error,
-                        source_error: data.source_error,
-                    })
-                }
-                Err(e) => {
-                    log::error!("Failed to parse check-peer-status response: {}", e);
-                    Err(format!("Parse error: {}", e))
-                }
+        Ok(resp) => match resp.json::<CheckPeerStatusResponse>().await {
+            Ok(data) => {
+                log::info!(
+                    "Check peer status: target={} allowed={}, source={:?} allowed={}",
+                    target_id,
+                    data.target_allowed,
+                    source_id,
+                    data.source_allowed
+                );
+                Ok(PeerStatusResult {
+                    target_allowed: data.target_allowed,
+                    source_allowed: data.source_allowed,
+                    target_error: data.target_error,
+                    source_error: data.source_error,
+                })
             }
-        }
+            Err(e) => {
+                log::error!("Failed to parse check-peer-status response: {}", e);
+                Err(format!("Parse error: {}", e))
+            }
+        },
         Err(e) => {
             log::error!("Failed to call check-peer-status API: {}", e);
             Err(format!("API call failed: {}", e))
@@ -323,6 +355,9 @@ mod tests {
     #[test]
     fn test_invalid_token() {
         let result = verify_token("invalid.token.here");
-        assert!(matches!(result, Err(JwtError::InvalidToken) | Err(JwtError::SignatureInvalid)));
+        assert!(matches!(
+            result,
+            Err(JwtError::InvalidToken) | Err(JwtError::SignatureInvalid)
+        ));
     }
 }
