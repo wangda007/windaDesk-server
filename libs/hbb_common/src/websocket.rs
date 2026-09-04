@@ -1,5 +1,6 @@
 use crate::{
     config::{use_ws, Config, Socks5Server, RELAY_PORT, RENDEZVOUS_PORT},
+    obfs::{WsObfsIn, WsObfsOut},
     protobuf::Message,
     socket_client::split_host_port,
     sodiumoxide::crypto::secretbox::Key,
@@ -25,6 +26,9 @@ pub struct WsFramedStream {
     addr: SocketAddr,
     encrypt: Option<Encrypt>,
     send_timeout: u64,
+    // 外层协议混淆（方案 E / P1）：与 TCP 路径同一套 protocol-key/version，按 Binary 消息边界工作。
+    obfs_out: WsObfsOut,
+    obfs_in: WsObfsIn,
 }
 
 impl WsFramedStream {
@@ -59,6 +63,8 @@ impl WsFramedStream {
             addr,
             encrypt: None,
             send_timeout: ms_timeout,
+            obfs_out: WsObfsOut::new(),
+            obfs_in: WsObfsIn::new(),
         };
 
         Ok(ws)
@@ -80,6 +86,8 @@ impl WsFramedStream {
             addr,
             encrypt: None,
             send_timeout: 0,
+            obfs_out: WsObfsOut::new(),
+            obfs_in: WsObfsIn::new(),
         })
     }
 
@@ -118,16 +126,19 @@ impl WsFramedStream {
     }
 
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
-        let msg = WsMessage::Binary(bytes);
-        if self.send_timeout > 0 {
-            timeout(
-                Duration::from_millis(self.send_timeout),
-                self.stream.send(msg),
-            )
-            .await??
-        } else {
-            self.stream.send(msg).await?
-        };
+        // 外层混淆：首个消息前会额外产生一个 SALT 消息，之后每个负载做流式 XOR。
+        for payload in self.obfs_out.wrap_send(bytes.to_vec()) {
+            let msg = WsMessage::Binary(Bytes::from(payload));
+            if self.send_timeout > 0 {
+                timeout(
+                    Duration::from_millis(self.send_timeout),
+                    self.stream.send(msg),
+                )
+                .await??
+            } else {
+                self.stream.send(msg).await?
+            };
+        }
         Ok(())
     }
 
@@ -147,7 +158,13 @@ impl WsFramedStream {
 
             match msg {
                 WsMessage::Binary(data) => {
-                    let mut bytes = BytesMut::from(&data[..]);
+                    // 先反混淆；对端首个 Binary 为其 SALT，unwrap_recv 返回 None，继续读取下一条。
+                    let plain = match self.obfs_in.unwrap_recv(data.to_vec()) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => continue,
+                        Err(err) => return Some(Err(err)),
+                    };
+                    let mut bytes = BytesMut::from(&plain[..]);
                     if let Some(key) = self.encrypt.as_mut() {
                         if let Err(err) = key.dec(&mut bytes) {
                             return Some(Err(err));

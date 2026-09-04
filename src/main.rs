@@ -26,6 +26,7 @@ fn main() -> ResultType<()> {
     );
     let matches = init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
     log::info!("Ports config: {}", ports_config::get_status());
+    log::info!("Protocol: {}", ports_config::init_obfs());
     // 初始化远程权限检查配置
     jwt::init_check_remote_permission();
     // 优先级：-p > ports.conf > .env/--config 的 PORT > 官方默认

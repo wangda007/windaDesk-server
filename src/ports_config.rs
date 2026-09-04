@@ -15,6 +15,9 @@ pub const DEFAULT_HBBS_PORT: i32 = 21116;
 pub const DEFAULT_HBBR_PORT: i32 = 21117;
 pub const DEFAULT_API_PORT: i32 = 21114;
 
+/// 自定义外层协议默认版本（方案 E / P1），两端必须一致。
+pub const DEFAULT_PROTOCOL_VERSION: u8 = 1;
+
 /// 端口来源，用于启动日志
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -49,6 +52,10 @@ struct Loaded {
     /// 运行目录 ports.conf 里显式写了的值
     file: Values,
     file_found: bool,
+    /// [proto] protocol-key：空 = 官方明文分帧；非空 = 启用外层帧混淆（需与客户端一致）。
+    proto_key: String,
+    /// [proto] protocol-version，缺省 1。
+    proto_version: u8,
 }
 
 static LOADED: Lazy<Loaded> = Lazy::new(load);
@@ -86,6 +93,18 @@ fn values_from_ini(conf: &Ini, origin: &str) -> Values {
     }
 }
 
+/// 从 Ini 提取 [proto] 的 protocol-key / protocol-version。
+fn proto_from_ini(conf: &Ini) -> (Option<String>, Option<u8>) {
+    let sec = conf.section(Some("proto"));
+    let key = sec
+        .and_then(|s| s.get("protocol-key"))
+        .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_owned());
+    let version = sec
+        .and_then(|s| s.get("protocol-version"))
+        .and_then(|v| v.trim().parse::<u8>().ok());
+    (key, version)
+}
+
 fn load() -> Loaded {
     let embedded = match Ini::load_from_str(DEFAULT_CONTENT) {
         Ok(conf) => values_from_ini(&conf, "embedded ports.conf"),
@@ -94,21 +113,58 @@ fn load() -> Loaded {
             Values::default()
         }
     };
-    let (file, file_found) = if std::path::Path::new(CONF_FILE).exists() {
+    let (embedded_key, embedded_ver) = match Ini::load_from_str(DEFAULT_CONTENT) {
+        Ok(conf) => proto_from_ini(&conf),
+        Err(_) => (None, None),
+    };
+    let (file, file_found, file_key, file_ver) = if std::path::Path::new(CONF_FILE).exists() {
         match Ini::load_from_file(CONF_FILE) {
-            Ok(conf) => (values_from_ini(&conf, CONF_FILE), true),
+            Ok(conf) => {
+                let (k, v) = proto_from_ini(&conf);
+                (values_from_ini(&conf, CONF_FILE), true, k, v)
+            }
             Err(e) => {
                 log::warn!("Failed to parse {}: {}, ignored", CONF_FILE, e);
-                (Values::default(), false)
+                (Values::default(), false, None, None)
             }
         }
     } else {
-        (Values::default(), false)
+        (Values::default(), false, None, None)
     };
+    // proto-key / version：运行目录 ports.conf > 嵌入默认。
+    let proto_key = file_key.or(embedded_key).unwrap_or_default();
+    let proto_version = file_ver
+        .or(embedded_ver)
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION);
     Loaded {
         embedded,
         file,
         file_found,
+        proto_key,
+        proto_version,
+    }
+}
+
+/// [proto] protocol-key：运行目录 ports.conf > 嵌入默认（可为空）。
+pub fn protocol_key() -> String {
+    LOADED.proto_key.clone()
+}
+
+/// [proto] protocol-version：运行目录 ports.conf > 嵌入默认，缺省 1。
+pub fn protocol_version() -> u8 {
+    LOADED.proto_version
+}
+
+/// 启动时把 [proto] 注入 hbb_common::obfs，返回可用于日志的启用状态（不含 key 明文）。
+pub fn init_obfs() -> String {
+    let key = protocol_key();
+    let version = protocol_version();
+    let enabled = !key.is_empty();
+    hbb_common::obfs::init_protocol(key.into_bytes(), version);
+    if enabled {
+        format!("custom outer protocol enabled (version={})", version)
+    } else {
+        "official plaintext framing (protocol-key empty)".to_owned()
     }
 }
 

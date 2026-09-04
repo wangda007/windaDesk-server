@@ -381,7 +381,7 @@ impl Proxy {
                 let stream =
                     super::timeout(self.ms_timeout, self.http_connect(stream, target)).await??;
                 Ok(FramedStream(
-                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new_stream()),
                     addr,
                     None,
                     0,
@@ -392,7 +392,7 @@ impl Proxy {
                 let stream =
                     super::timeout(self.ms_timeout, self.https_connect(stream, target)).await??;
                 Ok(FramedStream(
-                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new_stream()),
                     addr,
                     None,
                     0,
@@ -419,7 +419,7 @@ impl Proxy {
                     .await??
                 };
                 Ok(FramedStream(
-                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new_stream()),
                     addr,
                     None,
                     0,

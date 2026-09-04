@@ -15,6 +15,7 @@ use hbb_common::{
         stream::{SplitSink, StreamExt},
     },
     log,
+    obfs::{WsObfsIn, WsObfsOut},
     protobuf::{Message as _, MessageField},
     rendezvous_proto::{
         register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
@@ -56,7 +57,8 @@ type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
     TcpStream(TcpStreamSink),
-    Ws(WsSink),
+    // WebSocket 需在应用层做外层协议混淆，随 sink 保存该方向的发送状态。
+    Ws(WsSink, WsObfsOut),
 }
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
@@ -1001,8 +1003,10 @@ impl RendezvousServer {
                     Sink::TcpStream(s) => {
                         allow_err!(s.send(Bytes::from(bytes)).await);
                     }
-                    Sink::Ws(ws) => {
-                        allow_err!(ws.send(tungstenite::Message::Binary(bytes)).await);
+                    Sink::Ws(ws, obfs_out) => {
+                        for payload in obfs_out.wrap_send(bytes) {
+                            allow_err!(ws.send(tungstenite::Message::Binary(payload)).await);
+                        }
                     }
                 }
             }
@@ -1365,16 +1369,25 @@ impl RendezvousServer {
             };
             let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
             let (a, mut b) = ws_stream.split();
-            sink = Some(Sink::Ws(a));
+            sink = Some(Sink::Ws(a, WsObfsOut::new()));
+            let mut obfs_in = WsObfsIn::new();
             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
+                    let plain = match obfs_in.unwrap_recv(bytes.to_vec()) {
+                        Ok(Some(p)) => Bytes::from(p),
+                        Ok(None) => continue,
+                        Err(err) => {
+                            log::debug!("ws obfs from {:?}: {}", addr, err);
+                            break;
+                        }
+                    };
+                    if !self.handle_tcp(&plain, &mut sink, addr, key, ws).await {
                         break;
                     }
                 }
             }
         } else {
-            let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
+            let (a, mut b) = Framed::new(stream, BytesCodec::new_stream()).split();
             sink = Some(Sink::TcpStream(a));
             while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {

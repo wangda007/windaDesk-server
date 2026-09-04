@@ -31,6 +31,7 @@ fn main() -> ResultType<()> {
         }
     }
     log::info!("Ports config: {}", ports_config::get_status());
+    log::info!("Protocol: {}", ports_config::init_obfs());
     // 优先级：-p > ports.conf > .env 的 PORT(hbbs 端口)+1 > 官方默认
     let cli_port = matches
         .value_of("port")

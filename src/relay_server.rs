@@ -6,6 +6,7 @@ use hbb_common::{
     bytes::{Bytes, BytesMut},
     futures_util::{sink::SinkExt, stream::StreamExt},
     log,
+    obfs::{WsObfsIn, WsObfsOut},
     protobuf::Message as _,
     rendezvous_proto::*,
     sleep,
@@ -420,7 +421,7 @@ async fn make_pair(
             Ok(response)
         };
         let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
-        make_pair_(ws_stream, addr, key, limiter).await;
+        make_pair_(ObfsWsStream::new(ws_stream), addr, key, limiter).await;
     } else {
         make_pair_(FramedStream::from(stream, addr), addr, key, limiter).await;
     }
@@ -623,30 +624,60 @@ impl StreamTrait for FramedStream {
     }
 }
 
+/// WebSocket relay 端点：在原生 tungstenite 流之上叠加外层协议混淆（方案 E / P1）。
+/// 每方向独立 SALT/keystream，recv 先反混淆、send 先混淆，SALT 消息内部消费不外泄。
+struct ObfsWsStream {
+    inner: tokio_tungstenite::WebSocketStream<TcpStream>,
+    obfs_in: WsObfsIn,
+    obfs_out: WsObfsOut,
+}
+
+impl ObfsWsStream {
+    fn new(inner: tokio_tungstenite::WebSocketStream<TcpStream>) -> Self {
+        Self {
+            inner,
+            obfs_in: WsObfsIn::new(),
+            obfs_out: WsObfsOut::new(),
+        }
+    }
+}
+
 #[async_trait]
-impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
+impl StreamTrait for ObfsWsStream {
     async fn recv(&mut self) -> Option<Result<BytesMut, Error>> {
-        if let Some(msg) = self.next().await {
-            match msg {
-                Ok(msg) => {
-                    match msg {
-                        tungstenite::Message::Binary(bytes) => {
-                            Some(Ok(bytes[..].into())) // to-do: poor performance
+        // 循环跳过对端首个 SALT 消息（unwrap_recv 返回 None）。
+        loop {
+            match self.inner.next().await {
+                Some(Ok(msg)) => match msg {
+                    tungstenite::Message::Binary(bytes) => {
+                        match self.obfs_in.unwrap_recv(bytes.to_vec()) {
+                            Ok(Some(plain)) => return Some(Ok(plain[..].into())),
+                            Ok(None) => continue,
+                            Err(err) => {
+                                return Some(Err(Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    err.to_string(),
+                                )))
+                            }
                         }
-                        _ => Some(Ok(BytesMut::new())),
                     }
+                    _ => return Some(Ok(BytesMut::new())),
+                },
+                Some(Err(err)) => {
+                    return Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string())))
                 }
-                Err(err) => Some(Err(Error::new(std::io::ErrorKind::Other, err.to_string()))),
+                None => return None,
             }
-        } else {
-            None
         }
     }
 
     async fn send_raw(&mut self, bytes: Bytes) -> ResultType<()> {
-        Ok(self
-            .send(tungstenite::Message::Binary(bytes.to_vec()))
-            .await?) // to-do: poor performance
+        for payload in self.obfs_out.wrap_send(bytes.to_vec()) {
+            self.inner
+                .send(tungstenite::Message::Binary(payload))
+                .await?;
+        }
+        Ok(())
     }
 
     fn is_ws(&self) -> bool {
