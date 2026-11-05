@@ -27,34 +27,63 @@ pub fn spawn() {
         return;
     };
     let node = std::env::var("NODE_ID").ok().filter(|v| !v.trim().is_empty());
-    let token = std::env::var("NODE_TOKEN").ok().filter(|v| !v.trim().is_empty());
-    let (Some(node), Some(token)) = (node, token) else {
-        log::warn!("多中继 reporter：RELAY_REPORT_URL 已设置但缺少 NODE_ID/NODE_TOKEN，上报关闭");
+    let Some(node) = node else {
+        log::warn!("多中继 reporter：缺少 NODE_ID，上报关闭");
         return;
     };
+    // 凭证来源优先级：NODE_TOKEN（手工 env，语义不变）＞ NODE_TOKEN_FILE /
+    // 默认 ./relay_node_token（后台自动导出，见 MainNodeTokenInitializer）。
+    // 文件模式允许启动时文件尚不存在（首次部署 api 可能后启动），循环内等待；
+    // 若既无 env 又没有显式 NODE_TOKEN_FILE、也没有默认文件 → 维持旧行为不启用。
+    let token_env = std::env::var("NODE_TOKEN").ok().filter(|v| !v.trim().is_empty());
+    let explicit_file = std::env::var("NODE_TOKEN_FILE").ok().filter(|v| !v.trim().is_empty());
+    let token_file = if token_env.is_some() {
+        None // env 明确给了凭证：不启用文件模式（手工覆盖语义不变）
+    } else {
+        explicit_file.clone().or_else(|| {
+            let default = "relay_node_token".to_owned();
+            std::path::Path::new(&default).exists().then_some(default)
+        })
+    };
+    let mut token = token_env.or_else(|| token_file.as_deref().and_then(read_token_file));
+    if token.is_none() && token_file.is_none() {
+        log::warn!("多中继 reporter：缺少 NODE_TOKEN（也未提供 relay_node_token 文件），上报关闭");
+        return;
+    }
     let interval = std::env::var("REPORT_INTERVAL")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(10)
         .clamp(5, 60);
     log::info!(
-        "多中继 reporter 已启用：node={} interval={}s url={}/api/relay-node/report",
+        "多中继 reporter 已启用：node={} interval={}s token_source={} url={}/api/relay-node/report",
         node,
         interval,
+        if token.is_some() { "env" } else { "file(待写入)" },
         base.trim_end_matches('/')
     );
+    // 首次就是文件模式且文件缺失：token 空串占位，run 循环里等待文件出现。
+    let token = token.take().unwrap_or_default();
     hbb_common::tokio::spawn(async move {
         run(
             base.trim_end_matches('/').to_owned(),
             node,
             token,
+            token_file,
             interval,
         )
         .await;
     });
 }
 
-async fn run(base: String, node: String, token: String, interval: u64) {
+fn read_token_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+async fn run(base: String, node: String, mut token: String, token_file: Option<String>, interval: u64) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()
@@ -71,6 +100,20 @@ async fn run(base: String, node: String, token: String, interval: u64) {
     let mut pending_results: Vec<serde_json::Value> = Vec::new();
 
     loop {
+        // 文件模式启动竞态：后台尚未导出凭证时逐轮等待，不退出（首次部署
+        // hbbr 通常先于 api 就绪，等文件出现即自动开始上报）。
+        if token.is_empty() {
+            match token_file.as_deref().and_then(read_token_file) {
+                Some(t) => {
+                    token = t;
+                    log::info!("多中继 reporter：已从凭证文件取得 token，开始上报");
+                }
+                None => {
+                    sleep(Duration::from_secs(interval)).await;
+                    continue;
+                }
+            }
+        }
         let sessions = relay_server::snapshot_sessions().await;
         let mut in_bps = 0u64;
         let mut out_bps = 0u64;
@@ -108,6 +151,7 @@ async fn run(base: String, node: String, token: String, interval: u64) {
             Ok(resp) => {
                 if let Err(e) = resp.error_for_status_ref() {
                     log::warn!("多中继 reporter：上报被拒绝（不影响转发）：{}", e);
+                    try_refresh_token(&mut token, &token_file);
                 } else {
                     match resp.json::<serde_json::Value>().await {
                         Ok(v) => {
@@ -118,6 +162,7 @@ async fn run(base: String, node: String, token: String, interval: u64) {
                                     "多中继 reporter：后台拒绝：{}",
                                     v.get("msg").and_then(|m| m.as_str()).unwrap_or("")
                                 );
+                                try_refresh_token(&mut token, &token_file);
                             }
                         }
                         Err(e) => log::warn!("多中继 reporter：响应解析失败：{}", e),
@@ -130,6 +175,20 @@ async fn run(base: String, node: String, token: String, interval: u64) {
             }
         }
         sleep(Duration::from_secs(interval)).await;
+    }
+}
+
+/// 凭证被后台拒绝时重读凭证文件（后台“重置Token”后无需重启 hbbr，
+/// 下一轮自动带新凭证）。仅文件模式生效；env 模式维持原状由部署方管理。
+fn try_refresh_token(token: &mut String, token_file: &Option<String>) {
+    let Some(path) = token_file.as_deref() else {
+        return;
+    };
+    if let Some(t) = read_token_file(path) {
+        if t != *token {
+            *token = t;
+            log::info!("多中继 reporter：检测到凭证已更新（后台重置过 token），下一轮起使用新凭证");
+        }
     }
 }
 
