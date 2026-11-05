@@ -2,6 +2,7 @@ use clap::App;
 mod common;
 mod ports_config;
 mod relay_server;
+mod reporter;
 use common::get_env_port;
 use flexi_logger::*;
 use hbb_common::{log, ResultType};

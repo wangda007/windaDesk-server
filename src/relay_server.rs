@@ -27,7 +27,7 @@ use std::{
     io::prelude::*,
     io::Error,
     net::SocketAddr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 type Usage = (usize, usize, usize, usize);
@@ -37,6 +37,55 @@ lazy_static::lazy_static! {
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
+}
+
+// ==================== 多中继可观测支撑（P1，供 reporter.rs 读取） ====================
+// 设计红线（R2）：观测状态与转发路径隔离——会话表仅在既有的 1 秒刷新点顺带更新；
+// reporter 未启用（无环境变量）时这些结构随流量自然为空，无任何额外任务。
+
+/// 上报用单会话信息。方向语义（节点侧，与 /api/relay-node/report 协议一致）：
+/// bytes_in  = stream→peer（从配对发起方收到、转发给等待方）
+/// bytes_out = peer→stream（反向）
+#[derive(Clone, Default)]
+pub struct RelaySessionInfo {
+    pub uuid: String,
+    pub started_at_ms: u128,
+    /// 配对发起方的 ip:port（排障用，上报暂不携带）
+    #[allow(dead_code)]
+    pub peer_addr: String,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub in_bps: u64,
+    pub out_bps: u64,
+}
+
+lazy_static::lazy_static! {
+    /// 活跃转发会话（按 hbbr 配对 uuid 归因；后台据此做设备级流量）
+    pub static ref SESSIONS: RwLock<HashMap<String, RelaySessionInfo>> = Default::default();
+}
+
+/// 进程级累计转发位数（单调，后台差分算增量/判重启）
+pub static TOTAL_RELAYED_BITS: AtomicU64 = AtomicU64::new(0);
+
+pub async fn snapshot_sessions() -> Vec<RelaySessionInfo> {
+    SESSIONS.read().await.values().cloned().collect()
+}
+
+pub fn total_relayed_bytes() -> u64 {
+    TOTAL_RELAYED_BITS.load(Ordering::SeqCst) / 8
+}
+
+/// 供 reporter 进程内直接执行环回命令（等价于 loopback 文本口，无需自连）。
+/// 注意：check_cmd 现实现不使用 limiter 参数，此处仅为满足签名而构造。
+pub async fn run_control_cmd(cmd: &str) -> String {
+    check_cmd(cmd, <Limiter>::new(TOTAL_BANDWIDTH.load(Ordering::SeqCst) as _)).await
+}
+
+fn system_time_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
 }
 
 static DOWNGRADE_THRESHOLD_100: AtomicUsize = AtomicUsize::new(66); // 0.66
@@ -52,6 +101,10 @@ pub async fn start(port: &str, key: &str) -> ResultType<()> {
     // 初始化 License 模块
     license::init();
     log::info!("License status: {}", license::get_status());
+
+    // 多中继内置 reporter（P1）：设置了 RELAY_REPORT_URL/NODE_ID/NODE_TOKEN 才启用；
+    // 任何失败只记日志并退避，绝不影响转发路径（R2）。未配置时行为与官方完全一致。
+    crate::reporter::spawn();
 
     let key = get_server_sk(key);
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
@@ -370,6 +423,7 @@ async fn handle_connection(
     ws: bool,
 ) {
     let ip = hbb_common::try_into_v4(addr).ip();
+    let mut stream = stream;
     if !ws && ip.is_loopback() {
         let limiter = limiter.clone();
         tokio::spawn(async move {
@@ -383,6 +437,37 @@ async fn handle_connection(
             }
         });
         return;
+    }
+    // 令牌鉴权的跨主机命令连接（多中继 P1，与 hbbs handle_listener2 同一方案）：
+    // 设置 RUSTDESK_CMD_TOKEN 后允许非环回连接携带 "auth=<token> <命令>"；
+    // peek 探测不消耗字节，协议客户端零影响（R1 不动协议帧）。
+    if !ws {
+        let cmd_token = std::env::var("RUSTDESK_CMD_TOKEN").unwrap_or_default();
+        if !cmd_token.is_empty() {
+            let mut probe = [0; 1024];
+            let is_cmd = match timeout(1000, stream.peek(&mut probe)).await {
+                Ok(Ok(m)) => match std::str::from_utf8(&probe[..m]) {
+                    Ok(text) => hbbs::auth_cmd(text, &cmd_token).is_some(),
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if is_cmd {
+                let limiter = limiter.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0; 1024];
+                    if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
+                        if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
+                            if let Some(cmd) = hbbs::auth_cmd(data, &cmd_token) {
+                                let res = check_cmd(cmd, limiter).await;
+                                stream.write(res.as_bytes()).await.ok();
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+        }
     }
     let ip = ip.to_string();
     if BLOCKLIST.read().await.get(&ip).is_some() {
@@ -448,18 +533,37 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                         log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
                         let id = format!("{}:{}", addr.ip(), addr.port());
                         USAGE.write().await.insert(id.clone(), Default::default());
+                        // 会话表：按配对 uuid 归因（多中继上报的会话级流量来源）
+                        SESSIONS.write().await.insert(
+                            rf.uuid.clone(),
+                            RelaySessionInfo {
+                                uuid: rf.uuid.clone(),
+                                started_at_ms: system_time_millis(),
+                                peer_addr: id.clone(),
+                                ..Default::default()
+                            },
+                        );
                         if !stream.is_ws() && !peer.is_ws() {
                             peer.set_raw();
                             stream.set_raw();
                             log::info!("Both are raw");
                         }
-                        if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
+                        if let Err(err) = relay(
+                            addr,
+                            &mut stream,
+                            peer,
+                            limiter,
+                            id.clone(),
+                            rf.uuid.clone(),
+                        )
+                        .await
                         {
                             log::info!("Relay of {} closed: {}", addr, err);
                         } else {
                             log::info!("Relay of {} closed", addr);
                         }
                         USAGE.write().await.remove(&id);
+                        SESSIONS.write().await.remove(&rf.uuid);
                     } else {
                         log::info!("New relay request {} from {}", rf.uuid, addr);
                         PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
@@ -478,6 +582,7 @@ async fn relay(
     peer: &mut Box<dyn StreamTrait>,
     total_limiter: Limiter,
     id: String,
+    uuid: String,
 ) -> ResultType<()> {
     let ip = addr.ip().to_string();
     let mut tm = std::time::Instant::now();
@@ -485,6 +590,11 @@ async fn relay(
     let mut total = 0;
     let mut total_s = 0;
     let mut highest_s = 0;
+    // 方向计数（仅观测）：in = stream→peer，out = peer→stream（位）
+    let mut bits_in: u64 = 0;
+    let mut bits_out: u64 = 0;
+    let mut bits_in_window: u64 = 0;
+    let mut bits_out_window: u64 = 0;
     let mut downgrade: bool = false;
     let mut blacked: bool = false;
     let sb = SINGLE_BANDWIDTH.load(Ordering::SeqCst) as f64;
@@ -508,6 +618,9 @@ async fn relay(
                     total_limiter.consume(nb).await;
                     total += nb;
                     total_s += nb;
+                    bits_out += nb as u64;
+                    bits_out_window += nb as u64;
+                    TOTAL_RELAYED_BITS.fetch_add(nb as u64, Ordering::SeqCst);
                     if !bytes.is_empty() {
                         stream.send_raw(bytes.into()).await?;
                     }
@@ -527,6 +640,9 @@ async fn relay(
                     total_limiter.consume(nb).await;
                     total += nb;
                     total_s += nb;
+                    bits_in += nb as u64;
+                    bits_in_window += nb as u64;
+                    TOTAL_RELAYED_BITS.fetch_add(nb as u64, Ordering::SeqCst);
                     if !bytes.is_empty() {
                         peer.send_raw(bytes.into()).await?;
                     }
@@ -558,6 +674,20 @@ async fn relay(
                 id.clone(),
                 (elapsed as _, total as _, highest_s as _, speed as _),
             );
+            // 会话快照（与 USAGE 同一 1s 刷新点，仅观测；上报读取见 reporter.rs）
+            {
+                let in_bps = bits_in_window * 1000 / n as u64 / 8;
+                let out_bps = bits_out_window * 1000 / n as u64 / 8;
+                bits_in_window = 0;
+                bits_out_window = 0;
+                let mut sessions = SESSIONS.write().await;
+                if let Some(s) = sessions.get_mut(&uuid) {
+                    s.bytes_in = bits_in / 8;
+                    s.bytes_out = bits_out / 8;
+                    s.in_bps = in_bps;
+                    s.out_bps = out_bps;
+                }
+            }
             total_s = 0;
             if elapsed > DOWNGRADE_START_CHECK.load(Ordering::SeqCst)
                 && !downgrade

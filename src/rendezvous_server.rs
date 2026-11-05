@@ -1108,6 +1108,10 @@ impl RendezvousServer {
         self.relay_servers = self.relay_servers0.clone();
     }
 
+    /// 多中继指派语义（P1）：relay_servers 活跃列表由 check_relay_servers 维护为
+    /// 「后台下发顺序 + 剔除失败节点」；轮询仅在健康节点之间做均匀分摊，
+    /// 相对优先级（首位=后台评分最优）由列表顺序保证。客户端 manual 覆盖
+    /// （option relay-server）优先级更高，不走本函数。
     fn get_relay_server(&self, _pa: IpAddr, _pb: IpAddr) -> String {
         if self.relay_servers.is_empty() {
             return "".to_owned();
@@ -1295,6 +1299,7 @@ impl RendezvousServer {
     async fn handle_listener2(&self, stream: TcpStream, addr: SocketAddr) {
         let mut rs = self.clone();
         let ip = try_into_v4(addr).ip();
+        let mut stream = stream;
         if ip.is_loopback() {
             tokio::spawn(async move {
                 let mut stream = stream;
@@ -1307,6 +1312,36 @@ impl RendezvousServer {
                 }
             });
             return;
+        }
+        // 令牌鉴权的文本命令（多中继 P1）：容器化部署里管理后台与 hbbs 不同网段，
+        // 官方"仅环回"限制导致跨容器命令必挂。设置 RUSTDESK_CMD_TOKEN 后，允许非环回
+        // 连接携带 "auth=<token> <命令>"。用 peek 探测、不消耗字节：不是合法命令就原样
+        // 走协议路径（NAT 测试/在线请求等协议客户端零影响，R1 不动协议帧）。
+        let cmd_token = std::env::var("RUSTDESK_CMD_TOKEN").unwrap_or_default();
+        if !cmd_token.is_empty() {
+            let mut probe = [0; 1024];
+            let is_cmd = match timeout(1000, stream.peek(&mut probe)).await {
+                Ok(Ok(m)) => match std::str::from_utf8(&probe[..m]) {
+                    Ok(text) => auth_cmd(text, &cmd_token).is_some(),
+                    Err(_) => false,
+                },
+                _ => false,
+            };
+            if is_cmd {
+                tokio::spawn(async move {
+                    let mut buffer = [0; 1024];
+                    // peek 未消费，这里重新读取完整命令文本（同一连接上紧随其后的数据）
+                    if let Ok(Ok(n)) = timeout(1000, stream.read(&mut buffer[..])).await {
+                        if let Ok(data) = std::str::from_utf8(&buffer[..n]) {
+                            if let Some(cmd) = auth_cmd(data, &cmd_token) {
+                                let res = rs.check_cmd(cmd).await;
+                                stream.write(res.as_bytes()).await.ok();
+                            }
+                        }
+                    }
+                });
+                return;
+            }
         }
         let stream = FramedStream::from(stream, addr);
         tokio::spawn(async move {
@@ -1474,31 +1509,53 @@ impl RendezvousServer {
     }
 }
 
+/// 剥离 "auth=<token> " 前缀并校验令牌（命令通道鉴权，内部网令牌，明文比较足够）。
+/// 返回 Some(命令) 表示这是一条合法的鉴权命令；None 表示应按普通协议处理。
+/// （pub：hbbr 的文本命令口用同一实现，见 relay_server::handle_connection）
+pub fn auth_cmd<'a>(text: &'a str, token: &str) -> Option<&'a str> {
+    let rest = text.trim_start().strip_prefix("auth=")?;
+    let (got, cmd) = rest.split_once(char::is_whitespace)?;
+    if !got.is_empty() && got == token {
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            None
+        } else {
+            Some(cmd)
+        }
+    } else {
+        None
+    }
+}
+
 async fn check_relay_servers(rs0: Arc<RelayServers>, tx: Sender) {
+    // 探测结果保持注册顺序（多中继 P1 / L1 优先级语义）：官方实现按并发完成时刻
+    // 收集存活节点，列表顺序会被完成时序随机化——后台下发的 relay-servers 就是
+    // 唯一指派源（priority 越小越优先），必须按索引对齐收集，失败节点剔除、
+    // 其余保持原序。
     let mut futs = Vec::new();
-    let rs = Arc::new(Mutex::new(Vec::new()));
     for x in rs0.iter() {
+        let x = x.clone();
         let mut host = x.to_owned();
         if !host.contains(':') {
             host = format!("{}:{}", host, ports_config::hbbr_port());
         }
-        let rs = rs.clone();
-        let x = x.clone();
         futs.push(tokio::spawn(async move {
             if FramedStream::new(&host, None, CHECK_RELAY_TIMEOUT)
                 .await
                 .is_ok()
             {
-                rs.lock().await.push(x);
+                Some(x)
+            } else {
+                None
             }
         }));
     }
-    join_all(futs).await;
-    log::debug!("check_relay_servers");
-    let rs = std::mem::take(&mut *rs.lock().await);
+    let results = join_all(futs).await;
+    let rs: Vec<String> = results.into_iter().filter_map(|r| r.unwrap_or(None)).collect();
     if !rs.is_empty() {
         tx.send(Data::RelayServers(rs)).ok();
     }
+    log::debug!("check_relay_servers");
 }
 
 // temp solution to solve udp socket failure
