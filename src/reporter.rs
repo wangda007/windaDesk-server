@@ -12,7 +12,9 @@
 // 等下一轮，绝不向上抛错、不重启、不影响转发。环境变量不全时整体不启用，
 // hbbr 行为与官方一致。
 use crate::{ports_config, relay_server, version};
-use hbb_common::{log, sleep, tokio::time::Duration};
+// 注意：hbb_common 顶层有个 `sleep(sec: f32)` 便捷函数，会遮蔽 tokio 的同名
+// 函数——这里显式引 tokio 版（参数是 Duration），勿改回 hbb_common::sleep。
+use hbb_common::{log, tokio::time::{sleep, Duration}};
 use serde_json::json;
 
 /// 入口：由 relay_server::start() 调用；未配置环境变量时直接返回（零开销）。
