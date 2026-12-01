@@ -38,8 +38,11 @@ pub struct Claims {
     /// 用户名（可选，兼容不同 API 实现）
     #[serde(default)]
     pub username: String,
-    /// 过期时间（Unix 时间戳）
-    pub exp: usize,
+    /// 过期时间（Unix 时间戳）。
+    /// 注意：Java 端配置 jwt.expire<=0 时签发的 token **不含 exp 声明（永久有效）**，
+    /// 因此这里必须是 Option：缺失 exp = 永不过期，而不是格式错误。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exp: Option<usize>,
     /// 签发时间（可选）
     #[serde(default)]
     pub iat: usize,
@@ -102,16 +105,24 @@ pub fn verify_token(token: &str) -> Result<Claims, JwtError> {
         // 尝试解析 token（不验证签名）
         let mut validation = Validation::new(Algorithm::HS256);
         validation.insecure_disable_signature_validation();
-        
+        // 永久 token 不含 exp：取消库对 exp 的强制要求（exp 存在时仍照常校验是否过期）
+        validation.required_spec_claims.remove("exp");
+
         match decode::<Claims>(token, &DecodingKey::from_secret(b""), &validation) {
             Ok(token_data) => {
                 let now = chrono::Utc::now().timestamp() as usize;
-                if token_data.claims.exp > now {
-                    log::debug!("Token valid (no signature check), user_id: {}", token_data.claims.get_user_id());
-                    Ok(token_data.claims)
-                } else {
-                    log::warn!("Token expired for user_id: {}", token_data.claims.get_user_id());
-                    Err(JwtError::Expired)
+                match token_data.claims.exp {
+                    Some(exp) if exp <= now => {
+                        log::warn!("Token expired for user_id: {}", token_data.claims.get_user_id());
+                        Err(JwtError::Expired)
+                    }
+                    _ => {
+                        log::debug!(
+                            "Token valid (no signature check), user_id: {}",
+                            token_data.claims.get_user_id()
+                        );
+                        Ok(token_data.claims)
+                    }
                 }
             }
             Err(e) => {
@@ -121,19 +132,24 @@ pub fn verify_token(token: &str) -> Result<Claims, JwtError> {
         }
     } else {
         // 正常验证 JWT
-        let validation = Validation::new(Algorithm::HS256);
+        let mut validation = Validation::new(Algorithm::HS256);
+        // 永久 token 不含 exp：取消库对 exp 的强制要求（exp 存在时仍照常校验是否过期）
+        validation.required_spec_claims.remove("exp");
         
         match decode::<Claims>(token, &DecodingKey::from_secret(SECRET.as_bytes()), &validation) {
             Ok(token_data) => {
                 let now = chrono::Utc::now().timestamp() as usize;
-                if token_data.claims.exp > now {
-                    log::debug!("Token valid, user_id: {}, sub: {}", 
-                        token_data.claims.get_user_id(), 
-                        token_data.claims.sub);
-                    Ok(token_data.claims)
-                } else {
-                    log::warn!("Token expired for user_id: {}", token_data.claims.get_user_id());
-                    Err(JwtError::Expired)
+                match token_data.claims.exp {
+                    Some(exp) if exp <= now => {
+                        log::warn!("Token expired for user_id: {}", token_data.claims.get_user_id());
+                        Err(JwtError::Expired)
+                    }
+                    _ => {
+                        log::debug!("Token valid, user_id: {}, sub: {}", 
+                            token_data.claims.get_user_id(), 
+                            token_data.claims.sub);
+                        Ok(token_data.claims)
+                    }
                 }
             }
             Err(e) => {
@@ -324,5 +340,43 @@ mod tests {
     fn test_invalid_token() {
         let result = verify_token("invalid.token.here");
         assert!(matches!(result, Err(JwtError::InvalidToken) | Err(JwtError::SignatureInvalid)));
+    }
+
+    /// 构造一个按当前 SECRET 签名的 token（无密钥环境下走免签名分支同样能通过）
+    fn make_token(exp: Option<usize>) -> String {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        let claims = Claims {
+            sub: "156".to_string(),
+            user_id: 0,
+            username: String::new(),
+            exp,
+            iat: chrono::Utc::now().timestamp() as usize,
+        };
+        encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(SECRET.as_bytes()),
+        )
+        .expect("encode token")
+    }
+
+    /// 永久 token（不含 exp，Java 端 jwt.expire<=0 签发）必须验证通过，
+    /// 不能报 “missing field `exp`” 格式错误。
+    /// （exp 字段带 skip_serializing_if，None 时 JSON 里确实不含该键，与 Java 无 exp 的 token 形态一致）
+    #[test]
+    fn test_token_without_exp_is_permanent() {
+        let token = make_token(None);
+        let result = verify_token(&token);
+        assert!(matches!(result, Ok(c) if c.get_user_id() == 156));
+    }
+
+    /// 带 exp 的 token 过期校验行为保持不变：未过期通过、已过期拒绝
+    #[test]
+    fn test_token_with_exp_still_validated() {
+        let now = chrono::Utc::now().timestamp() as usize;
+        let future = verify_token(&make_token(Some(now + 3600)));
+        assert!(matches!(future, Ok(_)));
+        let past = verify_token(&make_token(Some(now - 10)));
+        assert!(matches!(past, Err(JwtError::Expired)));
     }
 }
