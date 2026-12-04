@@ -1,5 +1,6 @@
 use crate::common::*;
 use crate::jwt;
+use crate::key_state;
 use crate::license;
 use crate::ports_config;
 use crate::security_config;
@@ -74,7 +75,6 @@ struct Inner {
     software_url: String,
     mask: Option<Ipv4Network>,
     local_ip: String,
-    sk: Option<sign::SecretKey>,
 }
 
 #[derive(Clone)]
@@ -99,7 +99,12 @@ enum LoopFailure {
 impl RendezvousServer {
     #[tokio::main(flavor = "multi_thread")]
     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
+        // 启动参数未显式指定 key（空/-/_）时，key 来自工作目录 id_ed25519(.pub) 文件，
+        // 交给 key_state 监视：管理后台改写文件后秒级热加载，进程不重启、连接不断。
+        // 显式 -k 指定则由外部管理，不监视文件（保持原语义）。
+        let hot_reload = key.is_empty() || key == "-" || key == "_";
         let (key, sk) = Self::get_server_sk(key);
+        key_state::set_initial(key.clone(), sk, hot_reload);
         let nat_port = port - 1;
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
@@ -138,7 +143,6 @@ impl RendezvousServer {
                 serial,
                 version,
                 software_url,
-                sk,
                 mask,
                 local_ip,
             }),
@@ -329,8 +333,11 @@ impl RendezvousServer {
         bytes: &BytesMut,
         addr: SocketAddr,
         socket: &mut FramedSocket,
-        key: &str,
+        _key: &str,
     ) -> ResultType<()> {
+        // 热加载：每条消息取当前 key
+        let current_key = key_state::public();
+        let key = current_key.as_str();
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
@@ -495,9 +502,12 @@ impl RendezvousServer {
         bytes: &[u8],
         sink: &mut Option<Sink>,
         addr: SocketAddr,
-        key: &str,
+        _key: &str,
         ws: bool,
     ) -> bool {
+        // 热加载：每条消息取当前 key，连接建立时捕获的旧值不再使用
+        let current_key = key_state::public();
+        let key = current_key.as_str();
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
@@ -1404,7 +1414,9 @@ impl RendezvousServer {
 
     #[inline]
     async fn get_pk(&mut self, version: &str, id: String) -> Bytes {
-        if version.is_empty() || self.inner.sk.is_none() {
+        // 热加载：签名用当前 sk（管理端轮换 key 后自动切换）
+        let sk = key_state::secret_key();
+        if version.is_empty() || sk.is_none() {
             Bytes::new()
         } else {
             match self.pm.get(&id).await {
@@ -1418,7 +1430,7 @@ impl RendezvousServer {
                         }
                         .write_to_bytes()
                         .unwrap_or_default(),
-                        self.inner.sk.as_ref().unwrap(),
+                        sk.as_ref().unwrap(),
                     )
                     .into()
                 }

@@ -4,6 +4,7 @@ pub mod common;
 mod database;
 mod peer;
 mod version;
+pub mod key_state;
 pub mod jwt;
 pub mod license;
 pub mod security_config;

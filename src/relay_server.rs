@@ -1,3 +1,4 @@
+use hbbs::key_state;
 use hbbs::license;
 use async_speed_limit::Limiter;
 use async_trait::async_trait;
@@ -53,7 +54,11 @@ pub async fn start(port: &str, key: &str) -> ResultType<()> {
     license::init();
     log::info!("License status: {}", license::get_status());
 
+    // key 热加载：显式以 "-"/"_" 启动（表示从 key 文件读取）时才监视文件变化；
+    // 启动参数为空 key 时保持“中继不校验 key”的原有语义，不因文件存在而自动启用。
+    let hot_reload = key == "-" || key == "_";
     let key = get_server_sk(key);
+    key_state::set_initial(key.clone(), None, hot_reload);
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -428,7 +433,10 @@ async fn make_pair(
     Ok(())
 }
 
-async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limiter: Limiter) {
+async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, _key: &str, limiter: Limiter) {
+    // 热加载：中继请求校验使用当前 key
+    let current_key = key_state::public();
+    let key = current_key.as_str();
     let mut stream = stream;
     if let Ok(Some(Ok(bytes))) = timeout(30_000, stream.recv()).await {
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
