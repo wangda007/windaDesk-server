@@ -22,7 +22,6 @@ use hbb_common::{
     },
     ResultType,
 };
-use sodiumoxide::crypto::sign;
 use std::{
     collections::{HashMap, HashSet},
     io::prelude::*,
@@ -54,11 +53,9 @@ pub async fn start(port: &str, key: &str) -> ResultType<()> {
     license::init();
     log::info!("License status: {}", license::get_status());
 
-    // key 热加载：显式以 "-"/"_" 启动（表示从 key 文件读取）时才监视文件变化；
-    // 启动参数为空 key 时保持“中继不校验 key”的原有语义，不因文件存在而自动启用。
-    let hot_reload = key == "-" || key == "_";
-    let key = get_server_sk(key);
-    key_state::set_initial(key.clone(), None, hot_reload);
+    // key 的解析与热加载统一由 key_state 完成；空 key 保持“不校验”的官方语义
+    key_state::init_relay(key);
+    let key = String::new();
     if let Ok(mut file) = std::fs::File::open(BLACKLIST_FILE) {
         let mut contents = String::new();
         if file.read_to_string(&mut contents).is_ok() {
@@ -582,27 +579,6 @@ async fn relay(
         }
     }
     Ok(())
-}
-
-fn get_server_sk(key: &str) -> String {
-    let mut key = key.to_owned();
-    if let Ok(sk) = base64::decode(&key) {
-        if sk.len() == sign::SECRETKEYBYTES {
-            log::info!("The key is a crypto private key");
-            key = base64::encode(&sk[(sign::SECRETKEYBYTES / 2)..]);
-        }
-    }
-
-    if key == "-" || key == "_" {
-        let (pk, _) = crate::common::gen_sk(300);
-        key = pk;
-    }
-
-    if !key.is_empty() {
-        log::info!("Key: {}", key);
-    }
-
-    key
 }
 
 #[async_trait]

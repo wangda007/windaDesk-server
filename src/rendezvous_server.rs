@@ -99,12 +99,11 @@ enum LoopFailure {
 impl RendezvousServer {
     #[tokio::main(flavor = "multi_thread")]
     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
-        // 启动参数未显式指定 key（空/-/_）时，key 来自工作目录 id_ed25519(.pub) 文件，
-        // 交给 key_state 监视：管理后台改写文件后秒级热加载，进程不重启、连接不断。
-        // 显式 -k 指定则由外部管理，不监视文件（保持原语义）。
-        let hot_reload = key.is_empty() || key == "-" || key == "_";
-        let (key, sk) = Self::get_server_sk(key);
-        key_state::set_initial(key.clone(), sk, hot_reload);
+        // key 的解析与热加载统一由 key_state 完成：未显式指定 key（空/-/_）时从
+        // id_ed25519(.pub) 文件解析并监视变化（支持“沿用旧集群公钥”的无签名模式）；
+        // 显式 -k 保持官方语义，不监视。实际校验逐条消息取 key_state 当前值。
+        key_state::init_server(key);
+        let key = String::new();
         let nat_port = port - 1;
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
@@ -1437,34 +1436,6 @@ impl RendezvousServer {
                 _ => Bytes::new(),
             }
         }
-    }
-
-    #[inline]
-    fn get_server_sk(key: &str) -> (String, Option<sign::SecretKey>) {
-        let mut out_sk = None;
-        let mut key = key.to_owned();
-        if let Ok(sk) = base64::decode(&key) {
-            if sk.len() == sign::SECRETKEYBYTES {
-                log::info!("The key is a crypto private key");
-                key = base64::encode(&sk[(sign::SECRETKEYBYTES / 2)..]);
-                let mut tmp = [0u8; sign::SECRETKEYBYTES];
-                tmp[..].copy_from_slice(&sk);
-                out_sk = Some(sign::SecretKey(tmp));
-            }
-        }
-
-        if key.is_empty() || key == "-" || key == "_" {
-            let (pk, sk) = crate::common::gen_sk(0);
-            out_sk = sk;
-            if !key.is_empty() {
-                key = pk;
-            }
-        }
-
-        if !key.is_empty() {
-            log::info!("Key: {}", key);
-        }
-        (key, out_sk)
     }
 
     #[inline]

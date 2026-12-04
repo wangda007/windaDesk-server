@@ -116,6 +116,10 @@ pub fn now() -> u64 {
         .unwrap_or_default()
 }
 
+/// 读取/生成 id_ed25519 密钥对（官方规则）。
+/// lib 与 bin 两个编译单元共享本文件：lib 内经 key_state 使用；bin 目标中可能无调用方，
+/// dead_code 属双单元共享文件的正常现象，不做删除。
+#[allow(dead_code)]
 pub fn gen_sk(wait: u64) -> (String, Option<sign::SecretKey>) {
     let sk_file = "id_ed25519";
     if wait > 0 && !std::path::Path::new(sk_file).exists() {
